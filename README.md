@@ -21,7 +21,8 @@ AI 는 `taildesk` CLI 로 화면을 보고 조작한다. 접속 비밀번호는 
 | 안드로이드 클라이언트 | `apps/client-android` | `dist/TailDesk.apk` |
 | 공용 규약 / 화면 인코딩 | `crates/proto`, `crates/media` | |
 
-포트: 47800 (TCP: HTTP·WebSocket, UDP: WebRTC). 영상 H.264(openh264), 데이터채널로 입력·제어·파일.
+포트: 47800 (TCP: HTTP·WebSocket, UDP: WebRTC). 영상 H.264(하드웨어 인코더 우선 — 맥 VideoToolbox, 윈도우 Media Foundation,
+안 되면 openh264), 소리 Opus(48kHz 스테레오), 데이터채널로 입력·제어·파일. 화질 '자동'은 네트워크 손실·지연에 맞춰 비트레이트·fps 를 조절한다.
 
 ## 쓰는 법
 
@@ -29,7 +30,7 @@ AI 는 `taildesk` CLI 로 화면을 보고 조작한다. 접속 비밀번호는 
   대시보드에 테일넷 기기와 각 PC 에 붙은 세션(누가·어떤 앱·AI 여부)이 보이고, [연결] / [보기 전용] / 세션별 [끊기].
 - **원격 PC 쪽**: 누군가 붙어 있으면 화면 위에 배너("TailDesk 원격 연결 중 — 기기(사용자) [끊기]")가 뜬다. 배너는 원격 화면 영상에는 찍히지 않는다.
 - **뷰어**: 위쪽 가운데 도구 막대 — 화면 선택, 보기 전용, 클립보드, 파일 보내기(원격 PC 사용자 '다운로드' 폴더로), Ctrl+Alt+Del,
-  특수키, 품질, 세션 목록·끊기, 전체 화면. 맥에서는 기본으로 Cmd→Ctrl, 오른쪽 Cmd→한/영.
+  특수키, 소리 켬/끔·볼륨(기본 켬), 품질(자동/고화질/보통/저화질), 세션 목록·끊기, 전체 화면. 맥에서는 기본으로 Cmd→Ctrl, 오른쪽 Cmd→한/영.
 - **폰**: 트랙패드 모드(한 손가락 이동·탭 클릭·두 손가락 탭 우클릭·두 손가락 스크롤·길게 눌러 끌기)와 직접 터치 모드, 핀치 확대, 소프트 키보드·특수키 줄.
 
 ## AI / CLI
@@ -61,12 +62,16 @@ apps/client-mac/build.sh && scripts/install-mac-client.sh
 apps/client-android/build.sh     # → dist/TailDesk.apk (서명 키는 ~/.android/taildesk-release.*, 저장소 밖)
 scripts/install-android-client.sh   # adb 로 연결된 폰이 있으면 설치
 
-cargo test --workspace           # 단위·종단 시험 (가짜 데스크톱 testagent ↔ testclient)
+cargo test --workspace           # 단위·종단 시험 (가짜 데스크톱 testagent ↔ testclient, 소리·자동 화질 포함)
 cargo test -p taildesk-agent-core --test chrome -- --ignored   # 실제 헤드리스 크롬 WebRTC 시험
 ```
 
 윈도우 교차 빌드 도구: `~/.local/toolchains/llvm-mingw` (`.cargo/config.toml` 참고, C++ 런타임 정적 링크 → DLL 의존 없음).
 `third_party/webrtc-dtls` 는 webrtc-dtls 0.11 에 "모르는 키 교환 그룹(크롬 158 의 X25519MLKEM768 등)은 건너뛰기" 패치를 한 것.
+`third_party/opus` 는 libopus 1.5.2 공식 소스(`cc` 로 정적 빌드, 윈도우 교차 빌드도 같은 방식).
+
+시험 클라이언트: `cargo run --release -p taildesk-agent-core --example testclient -- --url <호스트>:47800 --audio --seconds 10`
+(소리 패킷·레벨), `--loss 0.15 --loss-start 3 --loss-secs 8` (인위적 손실 → 자동 화질 반응).
 
 ## 맥 에이전트 권한
 
@@ -76,6 +81,7 @@ cargo test -p taildesk-agent-core --test chrome -- --ignored   # 실제 헤드�
 ## 알려진 한계
 
 - 맥 에이전트는 로그인 화면(사용자 세션 밖)을 다루지 않는다.
-- 소리 전송 없음.
+- 소리는 원격 → 클라 한 방향(시스템 출력 소리)만. 마이크·클라 → 원격 소리는 없음. 맥은 macOS 13+ (ScreenCaptureKit 오디오).
+- 자동 화질은 모든 시청자 공통 인코딩이라 가장 나쁜 시청자에 맞춰 모두 낮아진다.
 - 송출 화면·품질은 같은 PC 를 보는 모든 시청자에게 공통.
 - 브라우저/OS 가 먼저 가로채는 단축키(맥 Cmd+Tab 등)는 원격으로 갈 수 없다 (전체 화면 Keyboard Lock 시 일부 가능).

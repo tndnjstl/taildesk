@@ -32,7 +32,8 @@
 | 경로 | 내용 | 담당 |
 |---|---|---|
 | `crates/proto` | 공용 규약 (시그널링·채널·API·데스크톱 명령/이벤트·IPC·키 이름·테일넷 판별) | 기반(완료) |
-| `crates/media` | BGRA 축소·I420 변환, H.264 인코더(openh264), PNG/JPEG, 커서 PNG | 기반(완료) |
+| `crates/media` | BGRA 축소·I420/NV12 변환, H.264 인코더(openh264)·`VideoEncoder` 트레이트, Opus(소리), PNG/JPEG, 커서 PNG | 기반 + media |
+| `third_party/opus` | libopus 1.5.2 공식 소스, `cc` 로 정적 빌드 (`taildesk-opus-sys`, DLL 없음) | media |
 | `crates/agent-core` | 서버·게이트·whois·피어·WebRTC·세션·AI API·내장 클라이언트·가짜 데스크톱 | core |
 | `crates/cli` | `taildesk` CLI | core |
 | `crates/agent-win` | 윈도우 서비스 + 세션 헬퍼 + 설치 | windows |
@@ -59,6 +60,35 @@
 - 파일: `file` 채널로 받은 파일을 `GetDownloadDir` 로 받은 폴더에 저장.
 - 가짜 데스크톱(`testdesk`): 실제 플랫폼 없이 코어·클라이언트를 개발·시험하기 위한 움직이는 그림.
 
+## 미디어: 소리·하드웨어 인코딩·자동 화질 (media)
+
+- **원격 소리**: Opus 48kHz 스테레오, 20ms 프레임, 96 kbps(인밴드 FEC, 손실 5% 가정). 시청자마다 Opus sendonly 트랙
+  (`TrackLocalStaticSample`, 스트림 id `taildesk-audio`). 플랫폼은 소리를 켠 시청자가 **한 명이라도 있을 때만**
+  캡처한다 (`DesktopCommand::SetAudio{on}`) → `DesktopEvent::Audio{data,ts_us,samples}` → 코어가 소리를 켠 시청자 트랙에만 쓴다.
+  - 맥: ScreenCaptureKit 별도 SCStream(`capturesAudio`, `excludesCurrentProcessAudio`, 48k 스테레오). 영상 스트림과 따로라
+    화면 바꿈·설정 변경에도 끊기지 않는다. 권한은 화면 기록과 같다.
+  - 윈도우: 헬퍼(콘솔 세션) 안에서 WASAPI 루프백(기본 렌더 장치, 공유 모드, `AUTOCONVERTPCM` 으로 48k float 스테레오).
+  - 공통 `media::audio::AudioPacer`: 장치 PCM → 20ms Opus. 장치가 조용해 데이터를 안 주면(루프백은 무음 때 버퍼가 없음)
+    벽시계에 맞춰 무음 패킷을 채우고, 장치 시계가 벽시계와 어긋나면 기준을 옮긴다.
+  - 클라이언트: 소리 기본 켬, 툴바에 켬/끔·볼륨. 자동재생 정책은 '연결' 클릭(사용자 제스처) 때 `<audio>` 를 미리 play() 하고,
+    막히면 다음 터치/클릭/키 한 번에 다시 시도.
+- **하드웨어 인코딩** (`media::VideoEncoder` 트레이트: 이름·하드웨어 여부·`set_rate`·`request_keyframe`·`encode(Picture)`):
+  - 맥: VideoToolbox H.264 — `EnableLowLatencyRateControl`(저지연 인코더, 안 되면 일반 하드웨어), RealTime,
+    `AllowFrameReordering=false`(B 프레임 없음), Constrained Baseline, 요청 때만 IDR(ForceKeyFrame), AverageBitRate·DataRateLimits·
+    ExpectedFrameRate 를 세션 재생성 없이 변경. SCK 의 NV12 IOSurface 픽셀 버퍼를 **복사 없이** 넣고 AVCC → Annex-B(+SPS/PPS).
+  - 윈도우: Media Foundation H.264 인코더 MFT — 하드웨어 MFT 우선(NVENC 등), 비동기 MFT 이벤트 펌프, ICodecAPI 로 저지연·CBR·
+    MeanBitRate·B 프레임 0·ForceKeyFrame. 입력은 기존 GPU 경로(D3D11 비디오 프로세서 BGRA→NV12)의 NV12.
+  - 세션 생성 실패·연속 인코딩 오류면 openh264 로 자동 폴백. `TAILDESK_ENCODER=software` 로 강제 가능.
+  - 실제 인코더는 로그와 `DesktopEvent::MediaInfo` → `/api/info` 의 `media.videoEncoder`·`hardware`.
+- **자동 화질(ABR, `agent-core/src/abr.rs`)**: 시청자마다 RTCP RR(손실률·지터·LSR/DLSR→RTT)을 모아 1초마다 가장 나쁜 시청자 기준으로
+  공통 목표(비트레이트·fps)를 정한다. 손실 > 5% → ×0.8(초당 최대 1번), 손실 < 1% 가 5초 → ×1.1(상한 = 사용자가 고른 품질),
+  지연(RTT − 최근 30초 최소 RTT) > 250ms 또는 지터 > 50ms → 올리지 않음, > 500ms → ×0.9. 패킷이 적은 구간(정지 화면)의
+  손실률은 믿지 않는다. 하한 200 kbps, 목표가 상한의 절반 아래면 fps 도 비율만큼(최소 10). 소프트웨어 인코더면 자동일 때 fps 상한 30.
+  - 비트레이트·fps 변경은 키프레임 없이(openh264 도 `SetOption` 으로 실행 중 변경), 해상도(scale)가 바뀔 때만 키프레임.
+  - 클라이언트 '자동' 프리셋 = `quality{auto:true}`(상한 12 Mbps·60fps), 통계 패널에 지금 목표·인코더·손실·RTT.
+  - 시험: `testclient --loss 0.15 --loss-start 3 --loss-secs 8` (받은 영상 RTP 를 interceptor 맨 앞에서 버려 RR 손실로 보이게, NACK 끔),
+    종단 시험 `agent-core/tests/media.rs`.
+
 ## 윈도우 에이전트 (agent-win)
 
 `taildesk-agent.exe` 하나에 하위 명령:
@@ -77,7 +107,8 @@
   `CreateProcessAsUserW(lpDesktop="winsta0\\default")`. 그래서 **어떤 사용자가 로그인해 있든, 로그인 화면이든** 동작.
   - 입력 데스크톱 따라가기: `OpenInputDesktop` + `SetThreadDesktop` (Winlogon/UAC/잠금 화면 포함)
   - 캡처: DXGI Desktop Duplication (ACCESS_LOST·데스크톱 전환 시 재생성), 변화 없으면 마지막 화면 유지
-  - 인코딩: `taildesk-media::H264Encoder` → 압축된 프레임만 파이프로
+  - 인코딩: Media Foundation 하드웨어 H.264 MFT 우선, 안 되면 `taildesk-media::H264Encoder` → 압축된 프레임만 파이프로
+  - 소리: WASAPI 루프백 → Opus → 파이프 (`SetAudio` 로 켤 때만)
   - 커서: `GetCursorInfo` + 모양 → `CursorShape`/`CursorPos`
   - 입력: `SendInput` (W3C code → VK/스캔코드), 텍스트는 `KEYEVENTF_UNICODE`, Ctrl+Alt+Del 은 서비스가 `SendSAS`
   - 클립보드: 감시 + 쓰기
@@ -88,6 +119,8 @@
 
 - 사용자 LaunchAgent 로 로그인 시 시작. 서명된 `TailDesk Agent.app` (화면 기록·손쉬운 사용 권한 유지).
 - 캡처 ScreenCaptureKit, 입력 CGEvent, 클립보드 NSPasteboard, 배너 NSPanel(공유에서 제외).
+- 인코딩 VideoToolbox(하드웨어, 실패 시 openh264), 소리 ScreenCaptureKit 오디오 — 위 '미디어' 참고.
+  `taildesk-agent enc-bench` 로 하드웨어/소프트웨어 CPU 비교, `stream-test --audio` 로 소리 패킷·레벨 확인.
 - 로그인 화면 지원은 범위 밖(사용자 세션 에이전트).
 
 ## 클라이언트
