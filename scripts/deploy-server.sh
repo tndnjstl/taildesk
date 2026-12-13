@@ -12,6 +12,7 @@
 #   TAILDESK_DEPLOY_HOST  ssh 이름 (기본 ubuntu — ~/.ssh/config)
 #   TAILDESK_SERVER_IP    확인용 테일넷 주소 (기본 100.115.34.104)
 #   TAILDESK_DIST         올릴 설치 파일 폴더 (기본 저장소의 dist/ — *.apk *.exe *.msi *.dmg *.zip, *.app 은 zip 으로)
+#                         서버에 같은 이름의 더 새 파일이 있으면 그 파일은 건너뛴다 (서버에 직접 올린 새 빌드 보호)
 #
 # 서버 쪽 배치: ~/taildesk/server/{src/, data/, compose.yaml}
 #   data/ 는 배포해도 그대로 남는다 (TURN 비밀키 turn-secret, 접속 기록 history.jsonl, 기기 기록 devices.json, download/)
@@ -75,15 +76,30 @@ upload_files() {
     base="$(basename "$app" .app)"
     name="${base// /-}-mac.zip"
     ditto -c -k --sequesterRsrc --keepParent "$app" "$tmp/$name"
+    touch -r "$app" "$tmp/$name"   # 새것 비교는 앱의 수정 시각으로
     files+=("$tmp/$name")
   done
   shopt -u nullglob
-  if [ ${#files[@]} -eq 0 ]; then
+  # 서버에 같은 이름의 더 새(같은) 파일이 있으면 건너뜀 — 서버에 직접 올린 새 빌드를 예전 파일로 덮어쓰지 않게
+  # (맥 기본 rsync(openrsync)에는 --update 가 없어 수정 시각을 직접 비교)
+  local remote_list send=() f b lm rm_t
+  remote_list="$(remote "cd ~/$REMOTE/data/download 2>/dev/null && stat -c '%Y %n' -- * 2>/dev/null" || true)"
+  for f in ${files[@]+"${files[@]}"}; do
+    b="$(basename "$f")"
+    lm="$(stat -f %m "$f")"
+    rm_t="$(awk -v n="$b" '{t=$1; $1=""; sub(/^ /, ""); if ($0 == n) print t}' <<<"$remote_list")"
+    if [ -n "$rm_t" ] && [ "$rm_t" -ge "$lm" ]; then
+      warn "서버의 $b 이(가) 같거나 더 새것이라 건너뜀"
+    else
+      send+=("$f")
+    fi
+  done
+  if [ ${#send[@]} -eq 0 ]; then
     warn "올릴 설치 파일이 없습니다 ($DIST)"
   else
-    say "설치 파일 올리기: $(for f in "${files[@]}"; do printf '%s ' "$(basename "$f")"; done)"
+    say "설치 파일 올리기: $(for f in "${send[@]}"; do printf '%s ' "$(basename "$f")"; done)"
     # (맥 기본 rsync 는 --chmod 가 없어 권한은 따로)
-    rsync -t "${files[@]}" "$HOST:$REMOTE/data/download/"
+    rsync -t "${send[@]}" "$HOST:$REMOTE/data/download/"
     remote "chmod 644 ~/$REMOTE/data/download/* 2>/dev/null || true"
   fi
   rm -rf "$tmp"
