@@ -18,7 +18,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/taildesk-server /usr/local/bin/taildesk-server
 ENV TAILDESK_DATA=/data \
-    RUST_LOG=info
+    RUST_LOG=info,turn=warn,webrtc_util=warn,stun=warn
 VOLUME /data
 # HTTP·WebSocket 47900/tcp, TURN 3478/udp+tcp, 릴레이 49160-49200/udp (network_mode: host 로 쓴다)
 EXPOSE 47900/tcp 3478/udp 3478/tcp

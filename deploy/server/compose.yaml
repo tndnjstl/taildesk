@@ -17,7 +17,7 @@ services:
       TAILDESK_DATA: /data
       TAILDESK_BIND: auto
       TAILDESK_TAILSCALE: /usr/local/bin/tailscale
-      RUST_LOG: info
+      RUST_LOG: "info,turn=warn,webrtc_util=warn,stun=warn"
     volumes:
       - ./data:/data
       # tailscale whois/status (호스트의 tailscaled 소켓과 정적 바이너리)
