@@ -5,6 +5,9 @@
 //! cargo run -p taildesk-agent-core --example testclient -- --url ws://127.0.0.1:47810/ws --input-test
 //! cargo run -p taildesk-agent-core --example testclient -- --url hp-windows --out hp.h264 -v      # 보기만
 //! cargo run -p taildesk-agent-core --example testclient -- --url hp-windows --send-file big.zip
+//! # TailDesk 서버 경유 (시그널링 중계) + TURN 릴레이만 (iceTransportPolicy=relay)
+//! cargo run -p taildesk-agent-core --example testclient -- --url ws://100.115.34.104:47900/ws/100.127.226.94:47831 \
+//!     --ice http://100.115.34.104:47900 --relay
 //! ```
 //! 주의: `--input-test` 는 화면 아무 데나 클릭·키 입력을 하고, `--kick-others` 는 다른 사람의 연결을 끊는다.
 //! 상대가 testagent(가짜 데스크톱)가 아니면 `--yes-really` 없이는 거부한다. 사람이 쓰는 PC 에는 쓰지 말 것.
@@ -55,6 +58,21 @@ struct Args {
     /// 파일 보낼 때 바이너리 메시지 하나의 크기 (바이트)
     #[arg(long, default_value_t = taildesk_agent_core::proto::FILE_CHUNK)]
     chunk: usize,
+    /// 이 TailDesk 서버의 /api/ice (TURN) 를 ICE 서버로 쓴다 (예 http://100.115.34.104:47900)
+    #[arg(long, value_name = "서버")]
+    ice: Option<String>,
+    /// TURN 릴레이 후보만 쓴다 (iceTransportPolicy=relay). --ice 와 함께
+    #[arg(long, requires = "ice")]
+    relay: bool,
+}
+
+/// TailDesk 서버의 `/api/ice`
+fn fetch_ice(server: &str) -> Result<Vec<taildesk_agent_core::proto::server::IceServer>, String> {
+    let s = server.trim().trim_end_matches('/');
+    let base = if s.starts_with("http://") || s.starts_with("https://") { s.to_string() } else { format!("http://{s}") };
+    let v: taildesk_agent_core::proto::server::IceConfig =
+        ureq::get(&format!("{base}/api/ice")).timeout(std::time::Duration::from_secs(5)).call().map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())?;
+    Ok(v.ice_servers)
 }
 
 /// 상대가 testagent(testdesk 가짜 데스크톱)인지 `/api/info` 로 확인. 응답이 없으면 None.
@@ -111,6 +129,16 @@ async fn main() {
         },
         None => None,
     };
+    let ice_servers = match &a.ice {
+        Some(s) => match fetch_ice(s) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("실패: {s} 에서 ICE(TURN) 정보를 가져올 수 없습니다: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => vec![],
+    };
     let opts = Options {
         url: target,
         seconds: a.seconds,
@@ -122,6 +150,8 @@ async fn main() {
         verbose: a.verbose,
         stop_after_frames: None,
         send_file,
+        ice_servers,
+        relay_only: a.relay,
     };
     let url = opts.url.clone();
     let r = match run(opts).await {
@@ -154,6 +184,8 @@ async fn main() {
             "inputsSent": r.inputs_sent,
             "errors": r.errors,
             "elapsedMs": r.elapsed_ms,
+            "localCandidates": r.local_candidates,
+            "relayOnly": a.relay,
         });
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
     } else {
@@ -180,6 +212,9 @@ async fn main() {
         );
         println!("control     : {}", r.control_counts.iter().map(|(k, v)| format!("{k}×{v}")).collect::<Vec<_>>().join(", "));
         println!("최대 시청자 : {}", r.max_viewers_seen);
+        if !r.local_candidates.is_empty() {
+            println!("ICE 후보    : {}{}", r.local_candidates.join(", "), if a.relay { " (릴레이만)" } else { "" });
+        }
         if r.inputs_sent > 0 {
             println!("입력 보냄   : {}개", r.inputs_sent);
         }

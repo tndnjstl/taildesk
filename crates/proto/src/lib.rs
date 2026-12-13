@@ -9,6 +9,7 @@
 //! - [`ipc`]     : 윈도우 서비스 ↔ 세션 헬퍼 사이 파이프 프레이밍(MessagePack)
 //! - [`keys`]    : 사람이 쓰는 키 이름("ctrl+c") → W3C `KeyboardEvent.code`
 //! - [`net`]     : 테일넷 주소 판별
+//! - [`server`]  : TailDesk 서버(랑데부·릴레이) — 에이전트 상시 연결, 기기 목록, 접속 기록, TURN
 //!
 //! JSON 은 모두 camelCase, 메시지 종류는 `"t"` 필드로 구분한다.
 //! 자세한 설명은 `docs/PROTOCOL.md`.
@@ -21,6 +22,7 @@ pub mod input;
 pub mod ipc;
 pub mod keys;
 pub mod net;
+pub mod server;
 pub mod signal;
 
 pub use api::*;

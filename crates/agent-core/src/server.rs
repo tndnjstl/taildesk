@@ -117,6 +117,9 @@ pub async fn run(config: AgentConfig, desktop: DesktopLink, shutdown: impl Futur
         })
     };
 
+    // TailDesk 서버 상시 연결 (설정했을 때만). 서버가 없어도 아래 직접 접속은 그대로 동작한다.
+    let link_task = core.cfg.server.clone().map(|url| tokio::spawn(crate::link::run(core.clone(), url)));
+
     let (stop_tx, stop_rx) = watch::channel(false);
     let app = router(core.clone()).into_make_service_with_connect_info::<SocketAddr>();
     let mut servers = Vec::new();
@@ -155,6 +158,9 @@ pub async fn run(config: AgentConfig, desktop: DesktopLink, shutdown: impl Futur
         }
     }
     status_task.abort();
+    if let Some(t) = link_task {
+        t.abort();
+    }
     core.send(DesktopCommand::Banner { sessions: vec![] });
     core.send(DesktopCommand::StopStream);
     core.send(DesktopCommand::Shutdown);

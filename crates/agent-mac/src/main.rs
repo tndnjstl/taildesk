@@ -200,7 +200,7 @@ mod mac {
             }
         }
 
-        let mut cfg = AgentConfig { os: "macos".into(), os_version: os_version(), ..Default::default() };
+        let mut cfg = AgentConfig { os: "macos".into(), os_version: os_version(), server: taildesk_agent_core::settings::server(), ..Default::default() };
         if let Some(p) = args.num::<u16>(&["--port"]).or_else(|| std::env::var("TAILDESK_PORT").ok().and_then(|v| v.parse().ok())) {
             cfg.port = p;
         }

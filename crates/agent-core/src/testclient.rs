@@ -21,6 +21,8 @@ use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
+use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
@@ -54,6 +56,10 @@ pub struct Options {
     pub stop_after_frames: Option<u64>,
     /// 연결되면 file 채널로 파일 보내기 (결과는 control 의 fileStatus)
     pub send_file: Option<SendFile>,
+    /// ICE 서버 (TailDesk 서버 `/api/ice` 의 TURN 등). 비어 있으면 테일넷 직접 연결만
+    pub ice_servers: Vec<taildesk_proto::server::IceServer>,
+    /// TURN 릴레이 후보만 쓰기 (`iceTransportPolicy = relay` 와 같음)
+    pub relay_only: bool,
 }
 
 /// 파일 보내기 시험
@@ -78,6 +84,8 @@ impl Default for Options {
             verbose: false,
             stop_after_frames: None,
             send_file: None,
+            ice_servers: vec![],
+            relay_only: false,
         }
     }
 }
@@ -111,6 +119,8 @@ pub struct Report {
     pub errors: Vec<String>,
     pub inputs_sent: u64,
     pub elapsed_ms: u64,
+    /// 이 클라가 만든 ICE 후보 종류 (host / srflx / relay …, 만든 순서)
+    pub local_candidates: Vec<String>,
 }
 
 impl Report {
@@ -296,7 +306,16 @@ pub async fn run(opts: Options) -> anyhow::Result<Report> {
     s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
     s.set_include_loopback_candidate(true);
     let api = APIBuilder::new().with_media_engine(m).with_interceptor_registry(reg).with_setting_engine(s).build();
-    let pc = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
+    let cfg = RTCConfiguration {
+        ice_servers: opts
+            .ice_servers
+            .iter()
+            .map(|s| RTCIceServer { urls: s.urls.clone(), username: s.username.clone(), credential: s.credential.clone() })
+            .collect(),
+        ice_transport_policy: if opts.relay_only { RTCIceTransportPolicy::Relay } else { RTCIceTransportPolicy::All },
+        ..Default::default()
+    };
+    let pc = Arc::new(api.new_peer_connection(cfg).await?);
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
     {
@@ -449,6 +468,9 @@ pub async fn run(opts: Options) -> anyhow::Result<Report> {
                 let Some(ev) = ev else { break };
                 match ev {
                     Ev::LocalIce(c) => {
+                        if let Some(typ) = c.candidate.split_whitespace().skip_while(|w| *w != "typ").nth(1) {
+                            lock(&rep).local_candidates.push(typ.to_string());
+                        }
                         let sig = ClientSignal::Ice { candidate: IceCandidate {
                             candidate: c.candidate,
                             sdp_mid: c.sdp_mid,
