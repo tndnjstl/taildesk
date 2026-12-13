@@ -6,6 +6,9 @@
 //! - 커서 모양 2개(화살표·십자)를 3초마다 바꾸고, 위치는 입력을 따라가거나 원을 그린다
 //! - 입력은 tracing 로그 + 그림에 반영, 클립보드는 메모리, 스크린샷 PNG/JPEG,
 //!   배너는 로그, 다운로드 폴더는 `임시폴더/taildesk-test-downloads`
+//! - 파일 관리자용 '콘솔 사용자 홈' = `임시폴더/taildesk-testdesk-home` (바탕 화면·문서·다운로드 + 예제 파일,
+//!   `TAILDESK_TESTDESK_HOME` 으로 바꿀 수 있음), 휴지통 = 그 안의 `.Trash`
+//! - 채팅은 기록만 (글이 "echo " 로 시작하면 "에코: …" 로 답장), 원격 동작은 흉내만, 클립보드 이미지는 메모리
 //!
 //! 시험 코드는 [`spawn_with_probe`] 의 [`Probe`] 로 받은 입력·명령을 확인할 수 있다.
 
@@ -17,7 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use taildesk_media::{cursor_png, encode_image, EncoderSettings, H264Encoder, ImageKind};
 use taildesk_proto::{
-    CursorShape, DesktopCommand, DesktopEvent, DesktopState, DisplayInfo, EncodingParams, ImageFormat, InputEvent, Screenshot, SessionInfo,
+    ChatMessage, CursorShape, DesktopCommand, DesktopEvent, DesktopState, DisplayInfo, EncodingParams, ImageFormat, InputEvent, RemoteAction, Screenshot,
+    SessionInfo, UserDirs,
 };
 use tokio::sync::mpsc;
 
@@ -43,6 +47,48 @@ pub struct Stats {
     pub clipboard: String,
     pub screenshots: u64,
     pub shutdown: bool,
+    /// 받은 채팅 (원격 PC 배너에 보일 것)
+    pub chats: Vec<ChatMessage>,
+    /// 받은 원격 동작
+    pub actions: Vec<RemoteAction>,
+    pub input_blocked: bool,
+    /// 원격 클립보드 이미지 (PNG)
+    pub clip_image: Vec<u8>,
+    /// 휴지통으로 옮긴 경로
+    pub trashed: Vec<String>,
+}
+
+/// 가짜 데스크톱의 '콘솔 사용자 홈' (처음 한 번 예제 파일과 함께 만든다. 지운 예제는 되살리지 않음)
+pub fn test_home() -> std::path::PathBuf {
+    let home = std::env::var_os("TAILDESK_TESTDESK_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("taildesk-testdesk-home"));
+    if home.join("Documents").is_dir() {
+        return home;
+    }
+    for d in ["Desktop", "Documents", "Downloads", "Documents/사진", "Documents/빈 폴더"] {
+        let _ = std::fs::create_dir_all(home.join(d));
+    }
+    let samples: [(&str, &[u8]); 4] = [
+        ("Desktop/안녕하세요.txt", "TailDesk 가짜 데스크톱의 예제 파일입니다.\n".as_bytes()),
+        ("Documents/메모.md", b"# memo\n\n- one\n- two\n"),
+        ("Documents/data.bin", &[7u8; 300_000]),
+        ("Documents/\u{c0ac}\u{c9c4}/README.txt", b"photos go here\n"),
+    ];
+    for (n, b) in samples {
+        let p = home.join(n);
+        if !p.exists() {
+            let _ = std::fs::write(p, b);
+        }
+    }
+    home
+}
+
+/// PNG 머리(IHDR)에서 크기
+fn png_size(png: &[u8]) -> (u32, u32) {
+    if png.len() >= 24 && png.starts_with(b"\x89PNG") {
+        (u32::from_be_bytes([png[16], png[17], png[18], png[19]]), u32::from_be_bytes([png[20], png[21], png[22], png[23]]))
+    } else {
+        (0, 0)
+    }
 }
 
 /// 가짜 데스크톱 상태 엿보기
@@ -318,6 +364,50 @@ impl TestDesk {
             DesktopCommand::Shutdown => {
                 self.probe.with(|s| s.shutdown = true);
                 return false;
+            }
+            DesktopCommand::GetUserDirs { req } => {
+                let home = test_home();
+                let sub = |n: &str| home.join(n).display().to_string();
+                let dirs = UserDirs { user: "testdesk".into(), home: home.display().to_string(), desktop: sub("Desktop"), documents: sub("Documents"), downloads: sub("Downloads") };
+                return self.emit(DesktopEvent::UserDirs { req, dirs: Some(dirs) });
+            }
+            DesktopCommand::Trash { req, paths } => {
+                tracing::info!(target: "testdesk", "휴지통으로: {paths:?}");
+                let r = crate::fsmgr::move_to_dir(&paths, &test_home().join(".Trash"));
+                if r.is_ok() {
+                    self.probe.with(|s| s.trashed.extend(paths.iter().cloned()));
+                }
+                return self.emit(DesktopEvent::TrashDone { req, error: r.err() });
+            }
+            DesktopCommand::Chat { msg } => {
+                tracing::info!(target: "testdesk", "채팅 [{}] {:?}", msg.from, ascii(&msg.text, 60));
+                let echo = msg.text.strip_prefix("echo ").map(|t| format!("에코: {t}"));
+                self.banner = format!("CHAT {}", ascii(&msg.text, 40));
+                self.probe.with(|s| s.chats.push(msg));
+                if let Some(text) = echo {
+                    return self.emit(DesktopEvent::ChatReply { text });
+                }
+            }
+            DesktopCommand::Action { req, action } => {
+                tracing::info!(target: "testdesk", "원격 동작: {action:?}");
+                let msg = match action {
+                    RemoteAction::LockScreen => "가짜 데스크톱: 화면을 잠갔습니다 (흉내)".to_string(),
+                    RemoteAction::BlockInput { on } => {
+                        self.probe.with(|s| s.input_blocked = on);
+                        if on { "가짜 데스크톱: 원격 PC 입력을 막았습니다 (흉내)" } else { "가짜 데스크톱: 입력 차단을 풀었습니다 (흉내)" }.to_string()
+                    }
+                    RemoteAction::RestartAgent => "가짜 데스크톱: 재시작은 흉내만 냅니다".to_string(),
+                };
+                self.probe.with(|s| s.actions.push(action));
+                return self.emit(DesktopEvent::ActionResult { req, result: Ok(msg) });
+            }
+            DesktopCommand::SetClipboardImage { png } => {
+                let (width, height) = png_size(&png);
+                tracing::info!(target: "testdesk", "클립보드 ← 이미지 {width}x{height} ({} 바이트)", png.len());
+                self.clipboard = format!("[IMAGE {width}x{height}]");
+                self.probe.with(|s| s.clip_image = png.clone());
+                // 실제 플랫폼에서 다른 앱이 이미지를 복사한 것처럼 알린다
+                return self.emit(DesktopEvent::ClipboardImage { png, width, height });
             }
         }
         true

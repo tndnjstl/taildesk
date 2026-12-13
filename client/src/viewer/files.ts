@@ -1,7 +1,8 @@
 // 파일 올리기 (docs/PROTOCOL.md 2.3): begin → 64KiB 이하 바이너리들 → end, 결과는 control 의 fileStatus.
+// begin 의 dir 로 원격 폴더를 고를 수 있다 (파일 관리자). 없으면 원격 콘솔 사용자의 다운로드 폴더.
 // bufferedAmount 가 1MiB 를 넘으면 bufferedamountlow 를 기다린다. 한 번에 파일 하나씩.
 import { bytesText, toast } from '../dom';
-import { FILE_CHUNK } from '../proto';
+import { FILE_CHUNK, type FileControl } from '../proto';
 import type { Viewer } from './viewer';
 
 const HIGH_WATER = 1024 * 1024;
@@ -23,6 +24,8 @@ export interface Upload {
   path?: string;
   error?: string;
   startedAt: number;
+  /** 저장할 원격 폴더 (없으면 다운로드 폴더) */
+  dir?: string;
 }
 
 let seq = 0;
@@ -59,7 +62,7 @@ export class FileUploader {
     return this.list.filter((u) => u.state === 'queued' || u.state === 'sending' || u.state === 'waiting').length;
   }
 
-  add(files: File[]): void {
+  add(files: File[], dir?: string): void {
     if (this.v.viewOnly) {
       toast('보기 전용 상태에서는 파일을 보낼 수 없습니다', { level: 'warn' });
       return;
@@ -70,7 +73,7 @@ export class FileUploader {
         toast(`'${file.name}' 은 폴더라서 보낼 수 없습니다 (파일만 가능)`, { level: 'warn' });
         continue;
       }
-      this.list.push({ id: `f${Date.now().toString(36)}${(seq++).toString(36)}`, file, sent: 0, state: 'queued', startedAt: 0 });
+      this.list.push({ id: `f${Date.now().toString(36)}${(seq++).toString(36)}`, file, sent: 0, state: 'queued', startedAt: 0, dir });
     }
     // 오래된 완료 항목 정리
     if (this.list.length > 30) this.list = this.list.filter((u, i) => i >= this.list.length - 30 || u.state === 'queued' || u.state === 'sending');
@@ -153,7 +156,9 @@ export class FileUploader {
       this.changed();
     };
     try {
-      dc.send(JSON.stringify({ t: 'begin', id: u.id, name: u.file.name, size: u.file.size }));
+      const begin: FileControl = { t: 'begin', id: u.id, name: u.file.name, size: u.file.size };
+      if (u.dir) begin.dir = u.dir;
+      dc.send(JSON.stringify(begin));
       let lastUi = 0;
       for (let off = 0; off < u.file.size; off += READ_BLOCK) {
         const buf = new Uint8Array(await u.file.slice(off, off + READ_BLOCK).arrayBuffer());

@@ -25,7 +25,7 @@ use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use taildesk_proto::{
     now_ms, AgentControl, AgentSignal, ClientControl, ClientInfo, ClientSignal, CursorShape, IceCandidate, InputEvent, SessionInfo, SessionKind, DC_CONTROL,
-    DC_FILE, DC_INPUT,
+    DC_FILE, DC_FS, DC_INPUT,
 };
 use tokio::sync::mpsc;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
@@ -43,6 +43,7 @@ use webrtc::track::track_local::TrackLocal;
 
 use crate::core::{new_session_id, quality_msg, Core, SessionMsg};
 use crate::files::{file_task, FileMsg};
+use crate::fsmgr::{fs_task, FsIn};
 use crate::rtc::{candidate_address, first_mid};
 use crate::sysinfo::{truncate, who};
 
@@ -182,6 +183,7 @@ pub async fn run_session(core: Arc<Core>, socket: WebSocket, addr: SocketAddr) {
     out.close().await;
     drop(guard); // 목록에서 빼기 → 배너·세션 목록 갱신, 필요하면 StopStream
     pc.file_task.abort();
+    pc.fs_task.abort();
     pc.rtcp_task.abort();
     pc.ctl_task.abort();
     for r in pc.readers.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
@@ -195,6 +197,8 @@ struct Peer {
     ctl: CtlOut,
     ctl_task: tokio::task::JoinHandle<()>,
     file_task: tokio::task::JoinHandle<()>,
+    /// 파일 관리자 (fs 채널)
+    fs_task: tokio::task::JoinHandle<()>,
     rtcp_task: tokio::task::JoinHandle<()>,
     readers: Readers,
 }
@@ -353,6 +357,18 @@ async fn setup_pc(core: &Arc<Core>, id: &str, ev_tx: mpsc::UnboundedSender<Ev>) 
     });
     let file_task = tokio::spawn(file_task(core.clone(), id.to_string(), frx));
 
+    // 파일 관리자: 같은 채널로 응답·내려받기 데이터를 보낸다 (detach 해도 RTCDataChannel::send 는 그대로 동작)
+    let fs = pc.create_data_channel(DC_FS, ordered()).await?;
+    let (fstx, fsrx) = mpsc::channel::<FsIn>(64);
+    read_detached(&fs, &readers, None, move |data, is_string| {
+        let fstx = fstx.clone();
+        async move {
+            let msg = if is_string { FsIn::Text(data) } else { FsIn::Binary(data) };
+            let _ = fstx.send(msg).await;
+        }
+    });
+    let fs_task = tokio::spawn(fs_task(core.clone(), id.to_string(), fs, fsrx));
+
     {
         let tx = ev_tx.clone();
         pc.on_peer_connection_state_change(Box::new(move |s| {
@@ -372,7 +388,7 @@ async fn setup_pc(core: &Arc<Core>, id: &str, ev_tx: mpsc::UnboundedSender<Ev>) 
     let (ctx, crx) = mpsc::channel(CTL_QUEUE);
     let stalled = Arc::new(AtomicBool::new(false));
     let ctl_task = tokio::spawn(ctl_sender(control, crx, stalled.clone()));
-    Ok(Peer { pc, ctl: CtlOut { tx: ctx, stalled }, ctl_task, file_task, rtcp_task, readers })
+    Ok(Peer { pc, ctl: CtlOut { tx: ctx, stalled }, ctl_task, file_task, fs_task, rtcp_task, readers })
 }
 
 /// 원격 후보 걸러내기: 빈 후보·mDNS(.local)·허용되지 않은 주소는 버린다.
@@ -542,6 +558,7 @@ async fn drive(
                 let Some(m) = m else { return None };
                 match m {
                     SessionMsg::Kick(reason) => return Some(AgentSignal::Kicked { reason }),
+                    SessionMsg::Restart => return Some(AgentSignal::Error { message: "에이전트를 다시 시작합니다 — 잠시 뒤 자동으로 다시 연결합니다".into() }),
                     SessionMsg::Control(c) => {
                         if ctl_open {
                             ctl.send(&c);
@@ -610,6 +627,8 @@ fn send_initial(core: &Arc<Core>, id: &str, dc: &CtlOut, known: &mut HashSet<Str
         dc.send(&AgentControl::Cpos { x, y, vis });
     }
     dc.send(&AgentControl::ViewOnly { on: core.is_view_only(id) });
+    // 추가 기능 목록·최근 채팅 등 (세션 대기열을 거쳐 이어서 감)
+    core.send_feature_initial(id);
 }
 
 fn notice(level: &str, text: impl Into<String>) -> AgentControl {
@@ -652,6 +671,12 @@ fn handle_control(core: &Arc<Core>, id: &str, dc: &CtlOut, data: &[u8]) -> Optio
             dc.send(&AgentControl::ViewOnly { on: core.is_view_only(id) });
         }
         ClientControl::Ping { ts } => dc.send(&AgentControl::Pong { ts }),
+        ClientControl::Chat { text } => {
+            if let Err(e) = core.chat_from_viewer(id, &text) {
+                tracing::debug!("채팅 무시: {e}");
+            }
+        }
+        ClientControl::Action { action } => core.remote_action(id, action),
     }
     None
 }

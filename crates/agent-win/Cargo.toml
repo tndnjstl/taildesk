@@ -26,6 +26,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
 uuid.workspace = true
+# 클립보드 이미지 PNG ⇄ DIB (features 담당 추가, media 와 같은 버전)
+image.workspace = true
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.61"
@@ -49,6 +51,7 @@ features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
+    "Win32_System_Shutdown",
     "Win32_System_Environment",
     "Win32_Storage_FileSystem",
     "Win32_Graphics_Gdi",
