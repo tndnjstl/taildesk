@@ -1713,6 +1713,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-video-toolbox"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05bf9a3c14831a7d9641b0d81d87dd913ee238a012b2fde27db5a84b56f5df3e"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation",
+ "objc2-metal",
+]
+
+[[package]]
 name = "oid-registry"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2608,6 +2625,7 @@ name = "taildesk-agent-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64",
  "bytes",
@@ -2640,12 +2658,14 @@ dependencies = [
  "libc",
  "objc2",
  "objc2-app-kit",
+ "objc2-core-audio-types",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-core-media",
  "objc2-core-video",
  "objc2-foundation",
  "objc2-screen-capture-kit",
+ "objc2-video-toolbox",
  "openh264",
  "taildesk-agent-core",
  "taildesk-media",
@@ -2710,7 +2730,15 @@ version = "0.1.0"
 dependencies = [
  "image",
  "openh264",
+ "taildesk-opus-sys",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "taildesk-opus-sys"
+version = "1.5.2"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

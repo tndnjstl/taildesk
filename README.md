@@ -23,7 +23,8 @@ AI 는 `taildesk` CLI 로 화면을 보고 조작한다. 접속 비밀번호는 
 | TailDesk 서버 (랑데부·TURN 릴레이·접속 기록) | `crates/server`, `deploy/server` | han-ubuntu docker 컨테이너 `taildesk-server` (`http://100.115.34.104:47900/`) |
 | 공용 규약 / 화면 인코딩 | `crates/proto`, `crates/media` | |
 
-포트: 47800 (TCP: HTTP·WebSocket, UDP: WebRTC). 영상 H.264(openh264), 데이터채널로 입력·제어·파일.
+포트: 47800 (TCP: HTTP·WebSocket, UDP: WebRTC). 영상 H.264(하드웨어 인코더 우선 — 맥 VideoToolbox, 윈도우 Media Foundation,
+안 되면 openh264), 소리 Opus(48kHz 스테레오), 데이터채널로 입력·제어·파일. 화질 '자동'은 네트워크 손실·지연에 맞춰 비트레이트·fps 를 조절한다.
 서버(han-ubuntu): 47900/tcp (HTTP·WebSocket), 3478/udp+tcp (TURN), 49160-49200/udp (릴레이).
 
 ## 쓰는 법
@@ -33,7 +34,7 @@ AI 는 `taildesk` CLI 로 화면을 보고 조작한다. 접속 비밀번호는 
 - **원격 PC 쪽**: 누군가 붙어 있으면 화면 위에 배너("TailDesk 원격 연결 중 — 기기(사용자) [끊기]")가 뜬다. 배너는 원격 화면 영상에는 찍히지 않는다.
   배너의 [채팅]으로 시청자와 대화한다(새 메시지는 표시만 하고 포커스를 가져가지 않는다 — 답장 칸을 직접 눌러야 입력된다).
 - **뷰어**: 위쪽 가운데 도구 막대 — 화면 선택, 보기 전용, 클립보드, 파일 보내기(원격 PC 사용자 '다운로드' 폴더로), Ctrl+Alt+Del,
-  특수키, 품질, 세션 목록·끊기, 전체 화면. 맥에서는 기본으로 Cmd→Ctrl, 오른쪽 Cmd→한/영.
+  특수키, 소리 켬/끔·볼륨(기본 켬), 품질(자동/고화질/보통/저화질), 세션 목록·끊기, 전체 화면. 맥에서는 기본으로 Cmd→Ctrl, 오른쪽 Cmd→한/영.
   새 에이전트면 **파일 관리자**(원격 PC 폴더 탐색·내려받기(폴더는 zip)·아무 폴더로 올리기·새 폴더·이름 바꾸기·휴지통/삭제),
   **채팅**, **녹화**(webm, Safari 는 mp4), **원격 동작**(화면 잠그기·입력 차단(윈도우, 원격 PC 에서 Ctrl+Alt+Del 로 풀림)·에이전트 재시작),
   **클립보드 이미지** 주고받기도 된다.
@@ -92,7 +93,7 @@ scripts/install-android-client.sh   # adb 로 연결된 폰이 있으면 설치
 
 crates/agent-android/build-android.sh   # 안드로이드 에이전트 .so 만 (앱 빌드가 자동으로 부름, NDK 필요)
 
-cargo test --workspace           # 단위·종단 시험 (가짜 데스크톱 testagent ↔ testclient, 가짜 폰)
+cargo test --workspace           # 단위·종단 시험 (가짜 데스크톱 testagent ↔ testclient, 소리·자동 화질 포함, 가짜 폰)
 cargo test -p taildesk-agent-core --test chrome -- --ignored   # 실제 헤드리스 크롬 WebRTC 시험
 cargo test -p taildesk-server --test chrome_relay -- --ignored  # 크롬 ↔ 서버 경유 + TURN 릴레이 강제
 TAILDESK_TEST_SERVER=http://100.115.34.104:47900 cargo test -p taildesk-server --test chrome_relay -- --ignored  # 실제 서버로
@@ -102,6 +103,10 @@ cargo run --release -p taildesk-agent-core --example testclient -- --url ws://10
 
 윈도우 교차 빌드 도구: `~/.local/toolchains/llvm-mingw` (`.cargo/config.toml` 참고, C++ 런타임 정적 링크 → DLL 의존 없음).
 `third_party/webrtc-dtls` 는 webrtc-dtls 0.11 에 "모르는 키 교환 그룹(크롬 158 의 X25519MLKEM768 등)은 건너뛰기" 패치를 한 것.
+`third_party/opus` 는 libopus 1.5.2 공식 소스(`cc` 로 정적 빌드, 윈도우 교차 빌드도 같은 방식).
+
+시험 클라이언트: `cargo run --release -p taildesk-agent-core --example testclient -- --url <호스트>:47800 --audio --seconds 10`
+(소리 패킷·레벨), `--loss 0.15 --loss-start 3 --loss-secs 8` (인위적 손실 → 자동 화질 반응).
 
 ## 안드로이드 폰을 원격으로 (이 폰 원격 허용)
 
@@ -142,7 +147,8 @@ adb shell am start -n $P/com.tndnjstl.taildesk.agent.AgentActivity   # 원격 �
 ## 알려진 한계
 
 - 맥 에이전트는 로그인 화면(사용자 세션 밖)을 다루지 않는다.
-- 소리 전송 없음.
+- 소리는 원격 → 클라 한 방향(시스템 출력 소리)만. 마이크·클라 → 원격 소리는 없음. 맥은 macOS 13+ (ScreenCaptureKit 오디오).
+- 자동 화질은 모든 시청자 공통 인코딩이라 가장 나쁜 시청자에 맞춰 모두 낮아진다.
 - 송출 화면·품질은 같은 PC 를 보는 모든 시청자에게 공통.
 - 브라우저/OS 가 먼저 가로채는 단축키(맥 Cmd+Tab 등)는 원격으로 갈 수 없다 (전체 화면 Keyboard Lock 시 일부 가능).
 - 파일 내려받기: 안드로이드 앱은 받은 파일·녹화를 조각으로 휴대폰 **다운로드** 폴더에 바로 흘려 쓴다(앱의 저장 다리, 끝나면 토스트).

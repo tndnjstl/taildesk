@@ -63,6 +63,29 @@ export interface HostInfo {
   currentDisplay: number;
   state: DesktopState;
   sessions: SessionInfo[];
+  /** (media) 인코더·소리·자동 화질 상태. 구버전 에이전트는 없음 */
+  media?: MediaStatus;
+}
+
+/** (media) 인코딩·소리 상태: `/api/info` 의 media, control 의 `{"t":"media",…}` */
+export interface MediaStatus {
+  /** 영상 인코더 ("openh264" / "VideoToolbox" / MFT 이름). 모르면 빈 문자열 */
+  videoEncoder: string;
+  hardware: boolean;
+  /** 지금 목표 비트레이트 (bps) — 자동 화질이면 네트워크에 맞춰 바뀜 */
+  targetBitrate: number;
+  targetFps: number;
+  auto: boolean;
+  /** 가장 나쁜 시청자의 최근 손실률 (0~1, RTCP 수신 보고) */
+  loss: number;
+  /** 가장 나쁜 시청자의 RTT (ms, RTCP). 모르면 0 */
+  rttMs: number;
+  /** 원격 소리를 보낼 수 있음 */
+  audio: boolean;
+  /** 지금 소리를 캡처·송출 중 (소리를 켠 시청자 있음) */
+  audioOn: boolean;
+  /** 소리 캡처 방식·상태 */
+  audioSource: string;
 }
 
 export interface PeerInfo {
@@ -124,11 +147,16 @@ export type AgentControl =
   | { t: 'clip'; text: string }
   | { t: 'sessions'; list: SessionInfo[]; selfId: string }
   | { t: 'state'; state: DesktopState }
-  | { t: 'quality'; maxBitrate: number; maxFps: number; scale: number }
+  /** auto = 자동 화질 켜짐 (구버전 에이전트는 없음). maxBitrate·maxFps 는 상한 */
+  | { t: 'quality'; maxBitrate: number; maxFps: number; scale: number; auto?: boolean }
   | { t: 'viewOnly'; on: boolean }
   | { t: 'notice'; level: 'info' | 'warn' | 'error' | string; text: string }
   | { t: 'fileStatus'; id: string; ok: boolean; path?: string; error?: string; received: number }
   | { t: 'pong'; ts: number }
+  /** (media) 내 세션의 소리 상태. available = 원격 PC 가 소리를 보낼 수 있음 */
+  | { t: 'audio'; on: boolean; available: boolean }
+  /** (media) 지금 인코딩 목표·인코더 (자동 화질이 바꿀 때마다) */
+  | ({ t: 'media' } & MediaStatus)
   // ── 추가 기능 (구 에이전트는 보내지 않음) ──
   /** 지원하는 추가 기능: "fs" | "chat" | "actions" | "clipImage" */
   | { t: 'features'; list: string[] }
@@ -145,10 +173,13 @@ export type ClientControl =
   | { t: 'display'; id: number }
   | { t: 'clip'; text: string }
   | { t: 'kf' }
-  | { t: 'quality'; maxBitrate: number | null; maxFps: number | null; scale: number | null }
+  /** auto: 자동 화질 켜기/끄기 (없으면 그대로) */
+  | { t: 'quality'; maxBitrate: number | null; maxFps: number | null; scale: number | null; auto?: boolean }
   | { t: 'kick'; id: string }
   | { t: 'viewOnly'; on: boolean }
   | { t: 'ping'; ts: number }
+  /** (media) 내 세션 소리 받기 켜기/끄기 (에이전트 기본은 꺼짐 — 클라가 켠다) */
+  | { t: 'audio'; on: boolean }
   | { t: 'chat'; text: string }
   | { t: 'action'; action: ActionKind };
 

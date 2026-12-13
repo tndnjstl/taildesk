@@ -16,8 +16,8 @@ taildesk-agent — TailDesk 윈도우 에이전트
 사용법:
   taildesk-agent install [--no-start]   설치/업그레이드 (관리자)
   taildesk-agent uninstall              제거 (관리자)
-  taildesk-agent run [--port N] [--allow-any-ip]
-                                        디버그: 현재 세션에서 코어 + 캡처
+  taildesk-agent run [--port N] [--allow-any-ip] [--log 파일]
+                                        디버그: 현재 세션에서 코어 + 캡처 (TAILDESK_ENCODER=software 면 openh264)
   taildesk-agent selftest [--out 파일] [--png 파일] [--bench N]
                                         헬퍼 기능 점검
   taildesk-agent console-run [--wait 초] -- <명령…>
@@ -88,7 +88,10 @@ fn run_console(args: &[String]) -> anyhow::Result<()> {
     use taildesk_agent_core::{AgentConfig, DesktopLink};
     use taildesk_proto::{DesktopCommand, DesktopEvent};
 
-    logging::init_console();
+    match arg_value(args, "--log") {
+        Some(f) => logging::init_console_file(std::path::Path::new(&f)),
+        None => logging::init_console(),
+    }
     helper::set_dpi_awareness();
     let mut cfg = AgentConfig { os: "windows".into(), os_version: util::os_version(), server: taildesk_agent_core::settings::server(), ..Default::default() };
     if let Some(p) = arg_value(args, "--port") {

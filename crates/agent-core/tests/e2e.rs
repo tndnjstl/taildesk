@@ -93,6 +93,8 @@ async fn end_to_end() {
         .post("/api/input", r#"{"scale":0.5,"actions":[{"type":"click","x":320,"y":180},{"type":"key","combo":"ctrl+c"},{"type":"type","text":"hi"}]}"#)
         .await;
     assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    // API 는 명령을 데스크톱 채널에 넣고 바로 답한다 → 가짜 데스크톱이 8개를 다 받을 때까지 기다림 (부하가 크면 늦게 닿는다)
+    wait_until(3.0, || agent.probe.stats().inputs.len() >= before + 8).await;
     let st = agent.probe.stats();
     let new: Vec<&InputEvent> = st.inputs[before..].iter().map(|(_, e)| e).collect();
     assert_eq!(

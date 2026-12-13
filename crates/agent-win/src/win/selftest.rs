@@ -203,6 +203,62 @@ pub fn selftest(args: &[String]) -> anyhow::Result<()> {
                 times[times.len() - 1],
                 bytes / bench / 1024
             );
+            // (media) 하드웨어 인코더 (Media Foundation MFT): 같은 화면, 입력 → 출력까지 시간
+            super::helper::mf::com_init();
+            match super::helper::mf::MfEncoder::new(EncoderSettings { bitrate: 8_000_000, fps: 30 }) {
+                Ok(mut hwe) => {
+                    use taildesk_media::{Picture, VideoEncoder};
+                    let (ew, eh) = (w & !1, h & !1);
+                    let mut yuv = vec![0u8; ew * eh * 3 / 2];
+                    let mut times = Vec::new();
+                    let (mut bytes, mut outs, mut keys) = (0usize, 0usize, 0usize);
+                    let mut err = None;
+                    for t in 0..bench {
+                        buf.copy_from_slice(&f.data);
+                        let ox = (t * 17) % w.saturating_sub(300).max(1);
+                        for y in 200..500.min(h) {
+                            for x in ox..(ox + 300).min(w) {
+                                buf[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+                            }
+                        }
+                        taildesk_media::convert::bgra_to_i420(&buf, ew, eh, w * 4, &mut yuv)?;
+                        let t0 = Instant::now();
+                        match hwe.encode(&Picture::I420 { data: &yuv, width: ew, height: eh }) {
+                            Ok(v) => {
+                                for o in v {
+                                    outs += 1;
+                                    bytes += o.data.len();
+                                    keys += o.keyframe as usize;
+                                }
+                            }
+                            Err(e) => {
+                                err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                        times.push(t0.elapsed().as_secs_f64() * 1e3);
+                        // 30fps 박자 (하드웨어 레이트 제어가 실제 간격을 보게)
+                        std::thread::sleep(Duration::from_millis(33));
+                    }
+                    if let Some(e) = err {
+                        let _ = writeln!(r, "하드웨어 H.264 ({}) 실패: {e}", hwe.name());
+                    } else if !times.is_empty() {
+                        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                        let avg = times.iter().sum::<f64>() / times.len() as f64;
+                        let _ = writeln!(
+                            r,
+                            "하드웨어 H.264 ({}) {ew}x{eh} {bench}프레임: 입력→출력 평균 {avg:.1}ms 중앙 {:.1}ms 최대 {:.1}ms, 출력 {outs} (키 {keys}), 평균 {}KB/프레임",
+                            hwe.name(),
+                            times[times.len() / 2],
+                            times[times.len() - 1],
+                            bytes / outs.max(1) / 1024
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(r, "하드웨어 H.264 없음: {e}");
+                }
+            }
         }
     }
     print!("{r}");

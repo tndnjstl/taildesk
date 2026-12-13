@@ -1,4 +1,5 @@
 //! openh264 래퍼. 화면 공유용 설정(ScreenContentRealTime, Baseline, 비트레이트 제어).
+//! 비트레이트·fps 변경은 인코더를 다시 만들지 않고 SetOption 으로 바로 적용한다 (키프레임 없음 — 자동 화질용).
 
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Profile, RateControlMode, UsageType,
@@ -40,21 +41,80 @@ pub struct H264Encoder {
     last_ts: u64,
     /// encode_bgra 용 I420 버퍼 (재사용)
     scratch: Vec<u8>,
+    /// encode_nv12 용 I420 버퍼 (재사용)
+    nv12_scratch: Vec<u8>,
+}
+
+/// openh264 `ENCODER_OPTION_*` (codec_app_def.h)
+const OPT_FRAME_RATE: i32 = 4;
+const OPT_BITRATE: i32 = 5;
+const OPT_MAX_BITRATE: i32 = 6;
+/// `SPATIAL_LAYER_ALL`, `SPATIAL_LAYER_0`
+const LAYER_ALL: i32 = 4;
+const LAYER_0: i32 = 0;
+
+/// openh264 `SBitrateInfo`
+#[repr(C)]
+struct BitrateInfo {
+    layer: i32,
+    bitrate: i32,
 }
 
 impl H264Encoder {
     pub fn new(settings: EncoderSettings) -> Self {
-        Self { settings, enc: None, dims: (0, 0), want_idr: true, clock: std::time::Instant::now(), last_ts: 0, scratch: Vec::new() }
+        Self {
+            settings,
+            enc: None,
+            dims: (0, 0),
+            want_idr: true,
+            clock: std::time::Instant::now(),
+            last_ts: 0,
+            scratch: Vec::new(),
+            nv12_scratch: Vec::new(),
+        }
     }
 
     pub fn settings(&self) -> EncoderSettings {
         self.settings
     }
 
-    /// 설정 변경 → 다음 프레임에서 인코더 재생성(IDR 로 시작).
+    /// 설정 변경. 인코더가 이미 있으면 SetOption 으로 바로 적용(키프레임 없음),
+    /// 적용에 실패하면 다음 프레임에서 다시 만든다(IDR 로 시작).
     pub fn set_settings(&mut self, s: EncoderSettings) {
-        if s != self.settings {
-            self.settings = s;
+        if s == self.settings {
+            return;
+        }
+        let old = self.settings;
+        self.settings = s;
+        let Some(enc) = self.enc.as_mut() else { return };
+        let bps = s.bitrate.clamp(100_000, 100_000_000) as i32;
+        let raising = s.bitrate > old.bitrate;
+        let mut ok = true;
+        unsafe {
+            let api = enc.raw_api();
+            let set = |opt: i32, layer: i32| {
+                let mut b = BitrateInfo { layer, bitrate: bps };
+                api.set_option(opt as _, (&mut b as *mut BitrateInfo).cast()) == 0
+            };
+            // 층(0번)의 상한을 넘는 목표는 거부되므로: 올릴 때는 상한 먼저, 내릴 때는 목표 먼저
+            if raising {
+                ok &= set(OPT_MAX_BITRATE, LAYER_ALL);
+                ok &= set(OPT_MAX_BITRATE, LAYER_0);
+                ok &= set(OPT_BITRATE, LAYER_ALL);
+            } else {
+                ok &= set(OPT_BITRATE, LAYER_ALL);
+                ok &= set(OPT_MAX_BITRATE, LAYER_0);
+                ok &= set(OPT_MAX_BITRATE, LAYER_ALL);
+            }
+            if s.fps != old.fps {
+                let mut f = s.fps.clamp(1, 120) as f32;
+                ok &= api.set_option(OPT_FRAME_RATE as _, (&mut f as *mut f32).cast()) == 0;
+            }
+        }
+        if std::env::var_os("TAILDESK_MEDIA_DEBUG").is_some() {
+            eprintln!("[media] set_rate {} bps {} fps ok={ok}", s.bitrate, s.fps);
+        }
+        if !ok {
             self.enc = None;
             self.want_idr = true;
         }
@@ -138,6 +198,14 @@ impl H264Encoder {
         Ok(out)
     }
 
+    /// NV12(행 간격 지원) 한 장 인코딩 — I420 으로 풀어서 넘긴다.
+    pub fn encode_nv12(&mut self, y: &[u8], y_stride: usize, uv: &[u8], uv_stride: usize, width: usize, height: usize) -> Result<Option<EncodedFrame>, MediaError> {
+        let mut buf = std::mem::take(&mut self.nv12_scratch);
+        let r = crate::convert::nv12_to_i420(y, y_stride, uv, uv_stride, width, height, &mut buf).and_then(|_| self.encode_i420_ref(&buf, width, height));
+        self.nv12_scratch = buf;
+        r
+    }
+
     /// BGRA 한 장 인코딩. `scale`(0.05~1.0)만큼 줄여서 인코딩한다.
     pub fn encode_bgra(&mut self, bgra: &[u8], width: usize, height: usize, stride: usize, scale: f64) -> Result<Option<EncodedFrame>, MediaError> {
         let (w, h) = scaled_dims(width, height, scale);
@@ -206,6 +274,15 @@ mod tests {
             }
         }
         assert!(idr);
+        // 비트레이트·fps 바꿔도 키프레임 없이 이어짐 (자동 화질)
+        for (i, br) in [500_000u32, 4_000_000, 300_000].into_iter().enumerate() {
+            e.set_settings(EncoderSettings { bitrate: br, fps: 20 + i as u32 * 10 });
+            for t in 0..3 {
+                if let Some(f) = e.encode_bgra(&frame(w, h, 50 + t + i as u8 * 3), w, h, w * 4, 1.0).unwrap() {
+                    assert!(!f.keyframe, "비트레이트 변경 뒤 IDR 이 나옴 ({br})");
+                }
+            }
+        }
         // 축소 + 홀수 크기
         let f = e.encode_bgra(&frame(321, 241, 3), 321, 241, 321 * 4, 0.5).unwrap().unwrap();
         assert_eq!((f.width, f.height), (160, 120));

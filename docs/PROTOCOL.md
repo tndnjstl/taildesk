@@ -23,7 +23,12 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
 ```
 
 - **에이전트가 offer** 를 만든다: 비디오 m-line 하나(sendonly, H.264 `packetization-mode=1;profile-level-id=42e01f;level-asymmetry-allowed=1`)
-  + 데이터채널 3개 (에이전트가 생성, 클라는 `ondatachannel` 로 받음).
+  + 오디오 m-line 하나(sendonly, Opus PT 111 `opus/48000/2`, `minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1`, 20ms 프레임)
+  + 데이터채널 (input·control·file, 새 에이전트는 fs 도 — 에이전트가 생성, 클라는 `ondatachannel` 로 받음).
+  - 소리 트랙은 스트림 id 가 영상(`taildesk`)과 다른 `taildesk-audio` 다 (브라우저가 립싱크로 영상을 늦추지 않게).
+    클라는 영상·소리 트랙을 각자 `new MediaStream([track])` 으로 나눠 붙이는 게 좋다.
+  - 소리 RTP 는 클라가 control 로 `{"t":"audio","on":true}` 를 보내야 흐른다 (기본 꺼짐 — 아무도 안 들으면 캡처 안 함).
+    m=audio 가 없는 offer = 소리를 모르는 예전 에이전트.
 - 클라는 STUN/TURN 없이 `new RTCPeerConnection({iceServers: []})` 로도 된다. TailDesk 서버가 있으면 그 `/api/ice` 의
   TURN 을 넣을 수 있다 (6장 — 직접 UDP 가 안 될 때 TURN 릴레이로).
 - trickle ICE. 에이전트는 테일넷 주소 후보(+ 서버에 붙어 있으면 TURN relay 후보)만 보낸다.
@@ -66,7 +71,9 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
 | `{"t":"clip","text":"…"}` | 원격 클립보드 텍스트 바뀜. control 이 열린 직후에도 지금 클립보드를 한 번 보낸다(60KiB 이하일 때). 메시지 하나는 64KiB 를 넘을 수 없어 더 긴 클립보드는 오지 않는다 |
 | `{"t":"sessions","list":[SessionInfo],"selfId":"s-…"}` | 이 PC 의 모든 세션 (접속 직후 + 바뀔 때) |
 | `{"t":"state","state":DesktopState}` | 로그인 화면/잠금/사용자 전환 등 |
-| `{"t":"quality","maxBitrate":8000000,"maxFps":30,"scale":1.0}` | 적용된 품질 |
+| `{"t":"quality","maxBitrate":8000000,"maxFps":30,"scale":1.0,"auto":true}` | 적용된 품질. `auto` = 자동 화질(이때 maxBitrate·maxFps 는 **상한**) |
+| `{"t":"audio","on":true,"available":true}` | 내 세션의 소리 켬 상태 (접속 직후 `on:false` + audio 요청 응답). `available:false` = 이 PC 는 소리를 못 보냄 |
+| `{"t":"media", MediaStatus}` | 인코더·지금 목표 비트레이트/fps·손실·RTT·소리 상태 (접속 직후 + 목표가 바뀔 때, 목표가 그대로여도 손실·RTT 가 바뀌었으면 2초마다, 최대 초당 1번 정도) |
 | `{"t":"viewOnly","on":true}` | 내 세션 보기 전용 상태 |
 | `{"t":"notice","level":"info","text":"…"}` | 알림 |
 | `{"t":"fileStatus","id":"…","ok":true,"path":"C:\\Users\\mira\\Downloads\\a.zip","received":123}` | 파일 결과 |
@@ -83,7 +90,8 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
 | `{"t":"display","id":1}` | 송출 화면 바꾸기 (모든 시청자 공통) |
 | `{"t":"clip","text":"…"}` | 원격 클립보드에 넣기 |
 | `{"t":"kf"}` | 키프레임 요청 |
-| `{"t":"quality","maxBitrate":4000000,"maxFps":30,"scale":0.75}` | 품질 (null 은 그대로) |
+| `{"t":"quality","maxBitrate":4000000,"maxFps":30,"scale":0.75,"auto":false}` | 품질 (null 은 그대로). `auto` 생략 = 그대로, `true` = 자동 화질(값은 상한), `false` = 고정 |
+| `{"t":"audio","on":true}` | 내 세션 소리 켬/끔. 한 명이라도 켜면 에이전트가 소리 캡처를 시작, 모두 끄면 멈춤 |
 | `{"t":"kick","id":"s-…"}` | 세션 끊기 |
 | `{"t":"viewOnly","on":true}` | 내 세션 보기 전용 |
 | `{"t":"ping","ts":123.4}` | |
@@ -145,14 +153,27 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
 // HostInfo (/api/info, welcome.host)
 {"name":"hp-windows","hostname":"DESKTOP-JOSC2C7","os":"windows","osVersion":"…","version":"0.1.0","protocol":1,
  "tailscaleIps":["100.126.63.121"],"dnsName":"hp-windows.tail….ts.net","displays":[…],"currentDisplay":0,
- "state":{…},"sessions":[…]}
+ "state":{…},"sessions":[…],"media":{MediaStatus}}   // media 는 예전 에이전트엔 없음
+```
+
+- **자동 화질 (ABR)**: 에이전트가 각 시청자의 RTCP 수신 보고(RR: 손실률·지터, LSR/DLSR 로 RTT)를 읽어 1초마다
+  **가장 나쁜 시청자** 기준으로 공통 목표를 정한다 (인코딩은 1번 → 모든 시청자에 팬아웃). 손실 > 5% → 20% 낮춤,
+  손실 < 1% 가 5초 이어지면 → 10% 올림(상한 = 고른 품질), RTT 가 평소보다 250ms 넘게 늘면 올리지 않음·500ms 넘으면 10% 낮춤.
+  목표가 상한의 절반 아래면 fps 도 비율만큼 낮춘다(최소 10). 소프트웨어 인코더(openh264)면 자동일 때 fps 상한 30.
+  비트레이트·fps 변경은 키프레임을 만들지 않는다 (해상도 `scale` 이 바뀔 때만).
+
+```jsonc
+// MediaStatus (control 의 media, /api/info 의 media)
+{"videoEncoder":"VideoToolbox H.264 (저지연)"|"NVIDIA H.264 Encoder MFT"|"openh264","hardware":true,
+ "targetBitrate":6400000,"targetFps":30,"auto":true,"loss":0.02,"rttMs":12,
+ "audio":true,"audioOn":true,"audioSource":"ScreenCaptureKit 시스템 소리"|"WASAPI 루프백 …"}
 ```
 
 ## 4. HTTP API
 
 | 메서드 · 경로 | 요청 | 응답 |
 |---|---|---|
-| `GET /api/info` | | HostInfo |
+| `GET /api/info` | | HostInfo (+ `media`: MediaStatus — 인코더·자동 화질 목표·소리) |
 | `GET /api/sessions` | | `[SessionInfo]` |
 | `DELETE /api/sessions/{id}` | | `{"ok":true}` (AI 세션이면 그 주소 10분 차단) |
 | `GET /api/peers` | | `{"peers":[PeerInfo]}` — tailscale status + 온라인 기기마다 `/api/info` (짧은 타임아웃) |

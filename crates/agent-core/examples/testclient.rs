@@ -5,10 +5,14 @@
 //! cargo run -p taildesk-agent-core --example testclient -- --url ws://127.0.0.1:47810/ws --input-test
 //! cargo run -p taildesk-agent-core --example testclient -- --url hp-windows --out hp.h264 -v      # 보기만
 //! cargo run -p taildesk-agent-core --example testclient -- --url hp-windows --send-file big.zip
+//! cargo run -p taildesk-agent-core --example testclient -- --url 127.0.0.1:47841 --audio --seconds 10      # 소리 수신·레벨
+//! cargo run -p taildesk-agent-core --example testclient -- --url 127.0.0.1:47841 --seconds 30 --loss 0.1 --loss-start 3 --loss-secs 10
 //! # TailDesk 서버 경유 (시그널링 중계) + TURN 릴레이만 (iceTransportPolicy=relay)
 //! cargo run -p taildesk-agent-core --example testclient -- --url ws://100.115.34.104:47900/ws/100.127.226.94:47831 \
 //!     --ice http://100.115.34.104:47900 --relay
 //! ```
+//! `--audio` 는 소리를 켜고 Opus 패킷 수·손실·레벨(dBFS)만 잰다 (소리를 파일로 남기지 않음).
+//! `--loss` 는 받은 영상 RTP 를 그 비율만큼 버려(이 클라이언트 안에서만) 자동 화질 반응을 본다.
 //! 주의: `--input-test` 는 화면 아무 데나 클릭·키 입력을 하고, `--kick-others` 는 다른 사람의 연결을 끊는다.
 //! 상대가 testagent(가짜 데스크톱)가 아니면 `--yes-really` 없이는 거부한다. 사람이 쓰는 PC 에는 쓰지 말 것.
 //! 끝나면 받은 프레임·키프레임 수, 해상도, control 메시지 종류를 출력한다.
@@ -16,7 +20,8 @@
 //! `--out x.h264` 로 저장한 파일은 `ffplay x.h264` 등으로 볼 수 있다.
 
 use clap::Parser;
-use taildesk_agent_core::testclient::{run, Options, SendFile};
+use taildesk_media::audio::dbfs;
+use taildesk_agent_core::testclient::{run, LossPlan, Options, SendFile};
 
 #[derive(Parser)]
 #[command(name = "testclient", about = "TailDesk 시험용 WebRTC 클라이언트")]
@@ -58,6 +63,21 @@ struct Args {
     /// 파일 보낼 때 바이너리 메시지 하나의 크기 (바이트)
     #[arg(long, default_value_t = taildesk_agent_core::proto::FILE_CHUNK)]
     chunk: usize,
+    /// 소리를 켜고 Opus 수신 통계·레벨을 잰다
+    #[arg(long)]
+    audio: bool,
+    /// 받은 영상 RTP 를 이 비율(0~1)로 버린다 — 자동 화질 반응 시험 (NACK 끔)
+    #[arg(long)]
+    loss: Option<f64>,
+    /// 손실 주입 시작 (접속 후 초)
+    #[arg(long, default_value_t = 0.0)]
+    loss_start: f64,
+    /// 손실 주입 시간 (초, 0 = 끝까지)
+    #[arg(long, default_value_t = 0.0)]
+    loss_secs: f64,
+    /// 받은 RTCP 를 이만큼(ms) 늦게 처리해 지연을 흉내 (에이전트가 재는 RTT 가 그만큼 늘어남)
+    #[arg(long, default_value_t = 0)]
+    rtcp_delay_ms: u64,
     /// 이 TailDesk 서버의 /api/ice (TURN) 를 ICE 서버로 쓴다 (예 http://100.115.34.104:47900)
     #[arg(long, value_name = "서버")]
     ice: Option<String>,
@@ -150,6 +170,9 @@ async fn main() {
         verbose: a.verbose,
         stop_after_frames: None,
         send_file,
+        audio: a.audio,
+        loss: a.loss.map(|rate| LossPlan { rate: rate.clamp(0.0, 1.0), start: a.loss_start, secs: a.loss_secs }),
+        rtcp_delay_ms: a.rtcp_delay_ms,
         ice_servers,
         relay_only: a.relay,
         script: Vec::new(),
@@ -185,6 +208,22 @@ async fn main() {
             "inputsSent": r.inputs_sent,
             "errors": r.errors,
             "elapsedMs": r.elapsed_ms,
+            "audio": {
+                "track": r.audio.track,
+                "codec": r.audio.codec,
+                "rtpPackets": r.audio.rtp_packets,
+                "lostPackets": r.audio.lost_packets,
+                "bytes": r.audio.bytes,
+                "firstPacketMs": r.audio.first_packet_ms,
+                "decoded": r.audio.decoded,
+                "decodeErrors": r.audio.decode_errors,
+                "loudFrames": r.audio.loud_frames,
+                "peakDbfs": dbfs(r.audio.peak),
+                "rmsDbfs": dbfs(r.audio.rms),
+            },
+            "injectedDrops": r.injected_drops,
+            "media": r.media.last().map(|m| &m.1),
+            "targetHistory": r.target_history(),
             "localCandidates": r.local_candidates,
             "relayOnly": a.relay,
         });
@@ -211,6 +250,42 @@ async fn main() {
             "해상도      : {}",
             if r.resolutions.is_empty() { "모름".into() } else { r.resolutions.iter().map(|(w, h)| format!("{w}x{h}")).collect::<Vec<_>>().join(" → ") }
         );
+        if r.audio.track || a.audio {
+            let au = &r.audio;
+            println!(
+                "소리        : {} RTP {} (손실 {}), {:.1} KB, 디코드 {} (오류 {}), 첫 패킷 {} ms, 레벨 최대 {:.1} dBFS · RMS {:.1} dBFS (소리 있는 프레임 {})",
+                if au.codec.is_empty() { "트랙 없음".to_string() } else { au.codec.clone() },
+                au.rtp_packets,
+                au.lost_packets,
+                au.bytes as f64 / 1024.0,
+                au.decoded,
+                au.decode_errors,
+                fmt_opt(au.first_packet_ms),
+                dbfs(au.peak),
+                dbfs(au.rms),
+                au.loud_frames
+            );
+        }
+        if let Some((_, m)) = r.media.last() {
+            println!(
+                "미디어      : 인코더 {}{} · 목표 {} kbps · {} fps{} · 손실 {:.1}% · RTT {} ms · 소리 {}",
+                m.video_encoder,
+                if m.hardware { " (하드웨어)" } else { "" },
+                m.target_bitrate / 1000,
+                m.target_fps,
+                if m.auto { " (자동)" } else { "" },
+                m.loss * 100.0,
+                m.rtt_ms,
+                if m.audio { m.audio_source.as_str() } else { "없음" }
+            );
+        }
+        let hist = r.target_history();
+        if hist.len() > 1 {
+            println!("목표 변화   : {}", hist.iter().map(|(t, b)| format!("{:.1}s {}k", *t as f64 / 1000.0, b / 1000)).collect::<Vec<_>>().join(" → "));
+        }
+        if r.injected_drops > 0 {
+            println!("손실 주입   : 영상 RTP {}개 버림", r.injected_drops);
+        }
         println!("control     : {}", r.control_counts.iter().map(|(k, v)| format!("{k}×{v}")).collect::<Vec<_>>().join(", "));
         println!("최대 시청자 : {}", r.max_viewers_seen);
         if !r.local_candidates.is_empty() {

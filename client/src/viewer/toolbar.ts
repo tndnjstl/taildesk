@@ -6,6 +6,7 @@ import { copyText, h, sinceText, svg, toast } from '../dom';
 import { native } from '../env';
 import { I } from '../icons';
 import { settings, updateSettings } from '../settings';
+import { volumeSupported } from './audio';
 import { canReadImageClipboard, canWriteImageClipboard } from './clipimage';
 import { ask } from './dialog';
 import { uploadText } from './files';
@@ -21,13 +22,21 @@ interface Preset {
   q: Quality;
 }
 
+// '자동' = 자동 화질(에이전트가 RTCP 손실·지연을 보고 비트레이트·fps 를 조절), 값은 상한.
+// 나머지는 고정값 (auto:false).
 const PRESETS: Preset[] = [
-  { id: 'auto', label: '자동 (기본)', desc: '8 Mbps · 30fps · 원본 해상도', q: { maxBitrate: 8_000_000, maxFps: 30, scale: 1 } },
-  { id: 'high', label: '고화질', desc: '16 Mbps · 60fps · 원본 해상도 — 빠른 네트워크', q: { maxBitrate: 16_000_000, maxFps: 60, scale: 1 } },
-  { id: 'normal', label: '보통', desc: '4 Mbps · 30fps · 75% 해상도', q: { maxBitrate: 4_000_000, maxFps: 30, scale: 0.75 } },
-  { id: 'low', label: '저대역', desc: '1 Mbps · 15fps · 50% 해상도 — 모바일 데이터', q: { maxBitrate: 1_000_000, maxFps: 15, scale: 0.5 } },
+  { id: 'auto', label: '자동 (기본)', desc: '네트워크에 맞춰 조절 · 최대 12 Mbps · 60fps · 원본 해상도', q: { maxBitrate: 12_000_000, maxFps: 60, scale: 1, auto: true } },
+  { id: 'high', label: '고화질', desc: '16 Mbps · 60fps · 원본 해상도 — 빠른 네트워크', q: { maxBitrate: 16_000_000, maxFps: 60, scale: 1, auto: false } },
+  { id: 'normal', label: '보통', desc: '4 Mbps · 30fps · 75% 해상도', q: { maxBitrate: 4_000_000, maxFps: 30, scale: 0.75, auto: false } },
+  { id: 'low', label: '저대역', desc: '1 Mbps · 15fps · 50% 해상도 — 모바일 데이터', q: { maxBitrate: 1_000_000, maxFps: 15, scale: 0.5, auto: false } },
 ];
 
+/** 지금 적용된 값에 맞는 프리셋 (자동이면 상한과 상관없이 '자동') */
+function presetOf(q: Quality | null): string | undefined {
+  if (!q) return undefined;
+  if (q.auto) return 'auto';
+  return PRESETS.find((p) => !p.q.auto && p.q.maxBitrate === q.maxBitrate && p.q.maxFps === q.maxFps && Math.abs(p.q.scale - q.scale) < 0.01)?.id;
+}
 /** 터치 메뉴(아래 시트)에 보일 항목: 도구 막대 버튼 id 와 이름 */
 const SHEET_ITEMS: [string, string][] = [
   ['kbd', '키보드'],
@@ -38,6 +47,7 @@ const SHEET_ITEMS: [string, string][] = [
   ['displays', '화면 선택'],
   ['zoom', '확대 해제'],
   ['clipboard', '클립보드'],
+  ['audio', '소리'],
   ['files', '파일'],
   ['chat', '채팅'],
   ['record', '녹화'],
@@ -101,6 +111,8 @@ export class Toolbar {
   private dot: HTMLElement;
   private rttEl: HTMLElement;
   private fileInput: HTMLInputElement;
+  /** (media) 소리 볼륨 (데스크톱 도구 막대에만) */
+  private vol: HTMLInputElement;
   private imageInput: HTMLInputElement;
   private cleanups: (() => void)[] = [];
   private panelSig = '';
@@ -135,6 +147,15 @@ export class Toolbar {
       }
     });
 
+    // (media) 볼륨: 끌어도 화면 입력·도구 막대 숨김이 일어나지 않게
+    this.vol = h('input.tb-vol', { type: 'range', min: '0', max: '100', step: '1', title: '볼륨', 'aria-label': '원격 소리 볼륨' }) as HTMLInputElement;
+    this.vol.value = String(settings().audioVolume);
+    this.vol.addEventListener('pointerdown', (e) => e.stopPropagation());
+    this.vol.addEventListener('input', () => {
+      updateSettings({ audioVolume: Number(this.vol.value) });
+      this.poke();
+    });
+    this.vol.addEventListener('change', () => v.focusStage());
     this.imageInput = h('input', { type: 'file', accept: 'image/*', hidden: true }) as HTMLInputElement;
     this.imageInput.addEventListener('change', () => {
       const f = this.imageInput.files?.[0];
@@ -177,6 +198,8 @@ export class Toolbar {
         toast(next === 'trackpad' ? '트랙패드 모드: 손가락으로 커서를 밀어 움직이고, 탭하면 클릭' : '직접 터치 모드: 누른 곳을 바로 클릭', { ms: 2500 });
       }),
       sep(),
+      b('audio', I.volume, '소리 켜기/끄기', () => v.setAudio(!v.audioUi().on)),
+      this.vol,
       b('record', I.record, '녹화', () => {
         if (v.recorder.active) v.recorder.stop();
         else void v.recorder.start();
@@ -404,6 +427,10 @@ export class Toolbar {
           return settings().touchMode === 'trackpad' ? '트랙패드 모드' : '직접 터치 모드';
         case 'record':
           return v.recorder.active ? `녹화 중지 ${v.recorder.elapsedText()}` : '녹화';
+        case 'audio': {
+          const au = v.audioUi();
+          return !au.available ? '소리 없음' : au.blocked ? '소리 재생 허용' : au.on ? '소리 끄기' : '소리 켜기';
+        }
         case 'softbar':
           return v.softkeys?.barShown ? '특수키 줄 숨김' : '특수키 줄';
         case 'kbd':
@@ -534,6 +561,20 @@ export class Toolbar {
     setIcon(b.touchMode, settings().touchMode === 'trackpad' ? I.trackpad : I.touch);
     b.touchMode.title = settings().touchMode === 'trackpad' ? '지금: 트랙패드 모드 (누르면 직접 터치로)' : '지금: 직접 터치 모드 (누르면 트랙패드로)';
     b.stats.classList.toggle('on', settings().showStats);
+    // (media) 소리: 원격이 못 보내면 흐리게(툴팁에 이유), 브라우저가 막았으면 경고색
+    const au = v.audioUi();
+    b.audio.hidden = !au.shown;
+    setIcon(b.audio, au.on ? I.volume : I.volumeOff);
+    b.audio.classList.toggle('on', au.on && !au.blocked);
+    b.audio.classList.toggle('alert', au.blocked);
+    b.audio.classList.toggle('dis', !au.available);
+    b.audio.setAttribute('aria-disabled', String(!au.available));
+    b.audio.setAttribute('aria-pressed', String(au.on));
+    b.audio.title = au.why;
+    b.audio.setAttribute('aria-label', au.why);
+    this.vol.hidden = !au.shown || !au.available || v.touchUi || !volumeSupported();
+    this.vol.classList.toggle('off', !au.on);
+    if (document.activeElement !== this.vol) this.vol.value = String(settings().audioVolume);
     b.pin.classList.toggle('on', this.pinned);
     setIcon(b.fullscreen, document.fullscreenElement ? I.exitFullscreen : I.fullscreen);
     b.fullscreen.hidden = !document.fullscreenEnabled;
@@ -588,7 +629,7 @@ export class Toolbar {
       case 'displays':
         return JSON.stringify([k, v.displays, v.currentDisplay]);
       case 'quality':
-        return JSON.stringify([k, v.quality]);
+        return JSON.stringify([k, v.quality, v.media?.targetBitrate, v.media?.targetFps]);
       case 'sessions':
         return JSON.stringify([k, v.sessions, v.selfId, Math.floor(Date.now() / 60000)]);
       case 'keys':
@@ -657,17 +698,23 @@ export class Toolbar {
       }
       case 'quality': {
         const q = v.quality;
-        const cur = q ? PRESETS.find((p) => p.q.maxBitrate === q.maxBitrate && p.q.maxFps === q.maxFps && Math.abs(p.q.scale - q.scale) < 0.01)?.id : undefined;
+        const cur = presetOf(q);
+        const m = v.media;
+        const now = q
+          ? q.auto
+            ? `지금 적용: 자동 (최대 ${(q.maxBitrate / 1e6).toFixed(1)} Mbps · ${q.maxFps}fps · 해상도 ${Math.round(q.scale * 100)}%)${m && m.targetBitrate ? ` — 지금 목표 ${(m.targetBitrate / 1e6).toFixed(1)} Mbps · ${m.targetFps}fps` : ''}`
+            : `지금 적용: ${(q.maxBitrate / 1e6).toFixed(1)} Mbps · ${q.maxFps}fps · 해상도 ${Math.round(q.scale * 100)}%`
+          : '지금 적용된 값을 아직 받지 못했습니다.';
         body = [
           head('화질'),
-          h('div.panel-note', null, q ? `지금 적용: ${(q.maxBitrate / 1e6).toFixed(1)} Mbps · ${q.maxFps}fps · 해상도 ${Math.round(q.scale * 100)}%` : '지금 적용된 값을 아직 받지 못했습니다.', h('br'), '이 PC 를 보는 모든 시청자에게 공통으로 적용됩니다.'),
+          h('div.panel-note', null, now, h('br'), '이 PC 를 보는 모든 시청자에게 공통으로 적용됩니다.'),
           ...PRESETS.map((p) =>
             h(
               `button.opt${cur === p.id ? '.sel' : ''}`,
               {
                 type: 'button',
                 onclick: () => {
-                  if (v.control({ t: 'quality', maxBitrate: p.q.maxBitrate, maxFps: p.q.maxFps, scale: p.q.scale })) toast(`화질: ${p.label}`, { ms: 1800 });
+                  if (v.control({ t: 'quality', maxBitrate: p.q.maxBitrate, maxFps: p.q.maxFps, scale: p.q.scale, auto: p.q.auto })) toast(`화질: ${p.label}`, { ms: 1800 });
                   else toast('연결되지 않아 바꿀 수 없습니다', { level: 'warn' });
                 },
               },

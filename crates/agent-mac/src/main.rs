@@ -8,7 +8,8 @@
 //! taildesk-agent perms [--request]       권한 상태 (화면 기록·손쉬운 사용)
 //! taildesk-agent displays                화면 목록
 //! taildesk-agent shot [-o a.png] [--display N] [--scale S] [--jpeg]
-//! taildesk-agent stream-test [--seconds N] [--fps F] [--scale S] [--bitrate B]
+//! taildesk-agent stream-test [--seconds N] [--fps F] [--scale S] [--bitrate B] [--audio]
+//! taildesk-agent enc-bench [--width W] [--height H] [--fps F] [--seconds N] [--encoder hw|sw|both]
 //! taildesk-agent banner-test [--seconds N] [--chat]
 //! taildesk-agent cursor-test [-o c.png]
 //! taildesk-agent clip-test
@@ -45,7 +46,11 @@ mod platform;
 #[cfg(target_os = "macos")]
 mod selftest;
 #[cfg(target_os = "macos")]
+mod sckaudio;
+#[cfg(target_os = "macos")]
 mod shared;
+#[cfg(target_os = "macos")]
+mod vtenc;
 
 #[cfg(not(target_os = "macos"))]
 fn main() {

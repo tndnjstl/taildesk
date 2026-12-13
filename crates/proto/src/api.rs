@@ -40,6 +40,45 @@ pub struct HostInfo {
     pub current_display: u32,
     pub state: DesktopState,
     pub sessions: Vec<SessionInfo>,
+    /// (media 추가) 인코더·소리·자동 화질 상태. 구버전 에이전트는 없음
+    #[serde(default)]
+    pub media: MediaStatus,
+}
+
+/// (media 추가) 인코딩·소리 상태: `/api/info` 의 `media`, control 의 `{"t":"media",…}`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaStatus {
+    /// 영상 인코더 ("openh264" / "VideoToolbox" / Media Foundation MFT 이름). 모르면 빈 문자열
+    #[serde(default)]
+    pub video_encoder: String,
+    /// 하드웨어 인코더인가
+    #[serde(default)]
+    pub hardware: bool,
+    /// 지금 목표 비트레이트 (bps) — 자동 화질이면 네트워크에 맞춰 바뀐다
+    #[serde(default)]
+    pub target_bitrate: u32,
+    /// 지금 목표 fps
+    #[serde(default)]
+    pub target_fps: u32,
+    /// 자동 화질 켜짐
+    #[serde(default)]
+    pub auto: bool,
+    /// 가장 나쁜 시청자의 최근 손실률 (0~1, RTCP 수신 보고)
+    #[serde(default)]
+    pub loss: f64,
+    /// 가장 나쁜 시청자의 RTT (ms, RTCP). 모르면 0
+    #[serde(default)]
+    pub rtt_ms: u32,
+    /// 원격 소리를 보낼 수 있음
+    #[serde(default)]
+    pub audio: bool,
+    /// 지금 소리를 캡처·송출 중 (소리를 켠 시청자 있음)
+    #[serde(default)]
+    pub audio_on: bool,
+    /// 소리 캡처 방식·상태
+    #[serde(default)]
+    pub audio_source: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

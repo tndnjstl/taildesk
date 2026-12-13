@@ -182,3 +182,66 @@ mod tests {
         assert_eq!(scaled_dims(1920, 1080, 0.5), (960, 540));
     }
 }
+
+/// (media 추가) NV12(Y 평면 + CbCr 교차 평면, 행 간격 지원) → 촘촘한 I420. w,h 짝수.
+pub fn nv12_to_i420(y: &[u8], y_stride: usize, uv: &[u8], uv_stride: usize, w: usize, h: usize, out: &mut Vec<u8>) -> Result<(), MediaError> {
+    if w % 2 != 0 || h % 2 != 0 || w == 0 || h == 0 || y_stride < w || uv_stride < w || y.len() < y_stride * (h - 1) + w || uv.len() < uv_stride * (h / 2 - 1) + w {
+        return Err(MediaError::BadSize(format!("nv12 {w}x{h} stride {y_stride}/{uv_stride} len {}/{}", y.len(), uv.len())));
+    }
+    out.resize(w * h * 3 / 2, 0);
+    let (yo, rest) = out.split_at_mut(w * h);
+    let (uo, vo) = rest.split_at_mut(w * h / 4);
+    for r in 0..h {
+        yo[r * w..(r + 1) * w].copy_from_slice(&y[r * y_stride..r * y_stride + w]);
+    }
+    let cw = w / 2;
+    for r in 0..h / 2 {
+        let line = &uv[r * uv_stride..r * uv_stride + cw * 2];
+        let (ur, vr) = (&mut uo[r * cw..(r + 1) * cw], &mut vo[r * cw..(r + 1) * cw]);
+        for (c, pair) in line.chunks_exact(2).enumerate() {
+            ur[c] = pair[0];
+            vr[c] = pair[1];
+        }
+    }
+    Ok(())
+}
+
+/// (media 추가) 촘촘한 I420 → 촘촘한 NV12 (하드웨어 인코더 입력용). w,h 짝수.
+pub fn i420_to_nv12(i420: &[u8], w: usize, h: usize, out: &mut Vec<u8>) -> Result<(), MediaError> {
+    if w % 2 != 0 || h % 2 != 0 || i420.len() != w * h * 3 / 2 {
+        return Err(MediaError::BadSize(format!("i420 {w}x{h} len {}", i420.len())));
+    }
+    out.resize(w * h * 3 / 2, 0);
+    out[..w * h].copy_from_slice(&i420[..w * h]);
+    let (u, v) = i420[w * h..].split_at(w * h / 4);
+    for (i, pair) in out[w * h..].chunks_exact_mut(2).enumerate() {
+        pair[0] = u[i];
+        pair[1] = v[i];
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod nv12_tests {
+    use super::*;
+
+    #[test]
+    fn nv12_i420_roundtrip() {
+        let (w, h) = (4, 2);
+        let ys = 6;
+        let mut y = vec![0u8; ys * h];
+        for r in 0..h {
+            for c in 0..w {
+                y[r * ys + c] = (r * 10 + c) as u8;
+            }
+        }
+        let uv = vec![100, 200, 101, 201, 9, 9];
+        let mut i420 = Vec::new();
+        nv12_to_i420(&y, ys, &uv, 6, w, h, &mut i420).unwrap();
+        assert_eq!(i420, vec![0, 1, 2, 3, 10, 11, 12, 13, 100, 101, 200, 201]);
+        let mut nv = Vec::new();
+        i420_to_nv12(&i420, w, h, &mut nv).unwrap();
+        assert_eq!(nv, vec![0, 1, 2, 3, 10, 11, 12, 13, 100, 200, 101, 201]);
+        assert!(nv12_to_i420(&y, 2, &uv, 6, w, h, &mut i420).is_err());
+    }
+}

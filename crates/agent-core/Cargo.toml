@@ -28,6 +28,8 @@ ureq.workspace = true
 socket2.workspace = true
 tokio-tungstenite.workspace = true
 crc32fast.workspace = true
+# 시험 클라이언트의 인위적 손실 주입 interceptor (Cargo.lock 에 이미 있는 버전)
+async-trait = "0.1"
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

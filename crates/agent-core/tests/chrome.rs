@@ -9,6 +9,7 @@
 //! webrtc-dtls 0.11 원본은 그 값을 그대로 골라 "invalid named curve" 로 실패했다
 //! (→ third_party/webrtc-dtls 패치). 브라우저 기본값 그대로(answer 의 a=setup:active = 크롬이 DTLS 클라이언트)
 //! 붙어서 영상 프레임이 디코드되는지 확인한다.
+//! (media) 소리도 켜서 Opus 트랙의 패킷·에너지가 들어오는지 본다 (`--mute-audio` 라 스피커로는 나오지 않음).
 
 mod common;
 
@@ -46,6 +47,7 @@ fn run_chrome(chrome: &PathBuf, ws: &str, setup: &str) -> serde_json::Value {
             "--no-default-browser-check",
             "--disable-extensions",
             "--autoplay-policy=no-user-gesture-required",
+            "--mute-audio",
             "--enable-logging=stderr",
             "--v=0",
         ])
@@ -99,6 +101,13 @@ async fn chrome_default_setup_active() {
         assert!(r["framesDecoded"].as_u64().unwrap_or(0) >= 10, "{setup}: 디코드된 프레임 부족 {r}");
         assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(1280), Some(720)), "{r}");
         assert!(r["control"].as_u64().unwrap_or(0) > 0, "{setup}: control 메시지 없음 {r}");
+        // (media) 소리: Opus 48k 스테레오 트랙, 패킷 수신, 사인파 에너지
+        assert_eq!(r["audioTrack"], true, "{setup}: 소리 트랙 없음 {r}");
+        assert_eq!(r["audioOn"], true, "{setup}: audio on 응답 {r}");
+        assert_eq!(r["audioCodec"].as_str().map(|s| s.to_ascii_lowercase()).as_deref(), Some("audio/opus/48000/2"), "{r}");
+        assert!(r["audioPackets"].as_u64().unwrap_or(0) >= 100, "{setup}: 소리 패킷 부족 {r}");
+        assert!(r["audioEnergy"].as_f64().unwrap_or(0.0) > 0.0, "{setup}: 소리 에너지 0 {r}");
+        assert_eq!(r["media"]["videoEncoder"], "openh264", "{r}");
         // 크롬이 bye 를 보내고 죽으면 세션이 정리된다
         assert!(
             wait_until(15.0, || !agent.probe.stats().streaming).await,

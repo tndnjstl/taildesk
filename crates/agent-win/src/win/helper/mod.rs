@@ -4,9 +4,14 @@
 //! - capture : 입력 데스크톱 추적, DXGI/GDI 캡처, 커서, 상태·화면 목록 (+ encoder 스레드)
 //! - input   : SendInput (입력 데스크톱 추적)
 //! - ui      : 배너·채팅 창 + 클립보드(텍스트·이미지) (winsta0\default)
+//! - audio   : (media) 소리를 켠 시청자가 있을 때 WASAPI 루프백 → Opus
+//!
+//! (media) 인코더는 하드웨어(Media Foundation MFT) 우선, 안 되면 openh264. 실제 쓰는 인코더·소리 장치는
+//! [`MediaState`] 가 `DesktopEvent::MediaInfo` 로 알린다.
 //!
 //! 명령은 [`Backend::handle`] 로 들어오고, 이벤트는 [`EventTx`] 로 나간다.
 
+pub mod audio;
 pub mod capture;
 pub mod chat;
 pub mod clipimg;
@@ -15,13 +20,14 @@ pub mod desk;
 pub mod displays;
 pub mod gpu;
 pub mod input;
+pub mod mf;
 pub mod ui;
 
 use std::sync::atomic::AtomicU32;
 use std::sync::mpsc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
-use taildesk_proto::{DesktopCommand, DesktopEvent, DisplayInfo, InputEvent, RemoteAction};
+use taildesk_proto::{DesktopCommand, DesktopEvent, DisplayInfo, InputEvent, MediaInfo, RemoteAction};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub type EventTx = UnboundedSender<DesktopEvent>;
@@ -33,10 +39,47 @@ pub struct Shared {
     pub current: AtomicU32,
 }
 
+/// (media) 지금 쓰는 인코더·소리 장치. 바뀔 때마다 MediaInfo 를 통째로 보낸다 (코어는 통째로 바꿔 끼움).
+#[derive(Clone)]
+pub struct MediaState {
+    info: Arc<Mutex<MediaInfo>>,
+    events: EventTx,
+}
+
+impl MediaState {
+    pub fn new(events: EventTx) -> MediaState {
+        let info = MediaInfo { video_encoder: String::new(), hardware: false, audio: true, audio_source: "WASAPI 루프백".into() };
+        MediaState { info: Arc::new(Mutex::new(info)), events }
+    }
+
+    /// 고치고, 바뀌었으면 보낸다
+    pub fn update(&self, f: impl FnOnce(&mut MediaInfo)) {
+        let Ok(mut g) = self.info.lock() else { return };
+        let old = g.clone();
+        f(&mut g);
+        if *g != old {
+            let _ = self.events.send(DesktopEvent::MediaInfo(g.clone()));
+        }
+    }
+
+    /// 로그용: 인코더 이름 (하드웨어면 표시)
+    pub fn video_name(&self) -> String {
+        self.info.lock().map(|m| if m.hardware { format!("{} (하드웨어)", m.video_encoder) } else { m.video_encoder.clone() }).unwrap_or_default()
+    }
+
+    pub fn set_video(&self, name: &str, hardware: bool) {
+        self.update(|m| {
+            m.video_encoder = name.to_string();
+            m.hardware = hardware;
+        });
+    }
+}
+
 pub struct Backend {
     events: EventTx,
     cap: mpsc::Sender<capture::CapCmd>,
     input: mpsc::Sender<input::InputCmd>,
+    audio: mpsc::Sender<audio::AudioCmd>,
     ui: ui::UiHandle,
     threads: Vec<std::thread::JoinHandle<()>>,
     /// run 모드: SAS·다운로드 폴더도 여기서 처리
@@ -57,9 +100,12 @@ impl Backend {
         let (ctx, crx) = mpsc::channel();
         let (itx, irx) = mpsc::channel();
         let ui = ui::spawn(events.clone());
-        let t1 = capture::spawn(events.clone(), shared.clone(), crx);
+        let media = MediaState::new(events.clone());
+        let t1 = capture::spawn(events.clone(), shared.clone(), crx, media.clone());
         let t2 = input::spawn(shared, irx, events.clone());
-        Backend { events, cap: ctx, input: itx, ui, threads: vec![t1, t2], in_process }
+        let (atx, arx) = audio::channel();
+        let t3 = audio::spawn(events.clone(), media, arx);
+        Backend { events, cap: ctx, input: itx, audio: atx, ui, threads: vec![t1, t2, t3], in_process }
     }
 
     pub fn handle(&self, cmd: DesktopCommand) {
@@ -126,6 +172,9 @@ impl Backend {
                 };
                 let _ = self.events.send(DesktopEvent::ActionResult { req, result });
             }
+            DesktopCommand::SetAudio { on } => {
+                let _ = self.audio.send(audio::AudioCmd::On(on));
+            }
             DesktopCommand::Shutdown => {}
             _ => tracing::debug!("모르는 명령 무시"),
         }
@@ -140,6 +189,7 @@ impl Backend {
         self.ui.send(ui::UiCmd::Banner(Vec::new()));
         let _ = self.input.send(input::InputCmd::Quit);
         let _ = self.cap.send(capture::CapCmd::Quit);
+        let _ = self.audio.send(audio::AudioCmd::Quit);
         self.ui.send(ui::UiCmd::Quit);
         for t in self.threads.drain(..) {
             let _ = t.join();

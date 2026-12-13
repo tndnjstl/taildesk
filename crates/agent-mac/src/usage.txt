@@ -9,8 +9,10 @@ TailDesk 맥 에이전트
       화면 목록 (물리 픽셀, 배율)
   taildesk-agent shot [-o 파일.png] [--display N] [--scale S] [--jpeg]
       스크린샷 한 장 (코어 없이)
-  taildesk-agent stream-test [--seconds N] [--fps F] [--scale S] [--bitrate B]
-      캡처 + H.264 인코딩만 돌려 fps · 인코딩 시간 · CPU 측정
+  taildesk-agent stream-test [--seconds N] [--fps F] [--scale S] [--bitrate B] [--audio]
+      캡처 + H.264 인코딩만 돌려 fps · 인코딩 시간 · CPU 측정 (--audio: 시스템 소리 패킷·레벨도)
+  taildesk-agent enc-bench [--width W] [--height H] [--fps F] [--seconds N] [--encoder hw|sw|both]
+      화면 없이 합성 프레임으로 하드웨어(VideoToolbox)·소프트웨어(openh264) 인코더 CPU · fps 비교
   taildesk-agent banner-test [--seconds N] [--chat]
       가짜 세션 2개로 배너 표시 ([끊기] 누르면 출력). --chat 이면 채팅 2개를 표시하고
       포커스·활성화가 그대로인지 확인 (답장 칸에 직접 입력하면 출력)
@@ -26,4 +28,5 @@ TailDesk 맥 에이전트
 
 환경 변수:
   TAILDESK_PORT, TAILDESK_NAME, TAILDESK_TAILSCALE(tailscale CLI 경로),
-  TAILDESK_MAC_NATIVE=1 (송출을 논리 해상도 대신 물리 픽셀 기준으로), RUST_LOG
+  TAILDESK_MAC_NATIVE=1 (송출을 논리 해상도 대신 물리 픽셀 기준으로),
+  TAILDESK_ENCODER=software (하드웨어 H.264 대신 openh264), RUST_LOG

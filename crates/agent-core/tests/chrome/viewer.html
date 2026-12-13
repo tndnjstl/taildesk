@@ -4,12 +4,15 @@
   웹 클라이언트(client/)와 별개로, 브라우저 기본 동작 그대로 answer 한다 (setup 고치기 없음 → a=setup:active).
   ?ws=ws://127.0.0.1:PORT/ws  [&setup=passive 이면 answer 를 setup:passive 로 고쳐서 비교]
   결과는 console.log("TAILDESK_RESULT " + JSON) 한 줄 (크롬 --enable-logging=stderr 로 시험이 읽음).
+  (media) control 이 열리면 소리를 켜고 inbound-rtp audio 의 패킷·에너지를 잰다 (크롬은 --mute-audio 로 소리 안 냄).
 -->
 <meta charset="utf-8">
 <video id="v" autoplay muted playsinline></video>
+<audio id="a" autoplay></audio>
 <script>
 const q = new URLSearchParams(location.search);
-const out = { setup: null, dtlsState: null, dtlsRole: null, cipher: null, pcState: null, framesDecoded: 0, width: 0, height: 0, control: 0, channels: [], errors: [] };
+const out = { setup: null, dtlsState: null, dtlsRole: null, cipher: null, pcState: null, framesDecoded: 0, width: 0, height: 0, control: 0, channels: [], errors: [],
+  audioTrack: false, audioOn: null, audioCodec: null, audioPackets: 0, audioLost: 0, audioEnergy: 0, audioLevel: 0, media: null };
 let done = false;
 function finish() {
   if (done) return;
@@ -27,10 +30,30 @@ pc.onicecandidate = (e) => {
     ws.send(JSON.stringify({ t: 'ice', candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex, usernameFragment: c.usernameFragment } }));
   }
 };
-pc.ontrack = (e) => { document.getElementById('v').srcObject = e.streams[0] || new MediaStream([e.track]); };
+pc.ontrack = (e) => {
+  if (e.track.kind === 'audio') {
+    out.audioTrack = true;
+    const a = document.getElementById('a');
+    a.srcObject = new MediaStream([e.track]);
+    a.play().catch((err) => out.errors.push('audio play: ' + err));
+  } else {
+    document.getElementById('v').srcObject = new MediaStream([e.track]);
+  }
+};
 pc.ondatachannel = (e) => {
   out.channels.push(e.channel.label);
-  if (e.channel.label === 'control') e.channel.onmessage = () => out.control++;
+  if (e.channel.label === 'control') {
+    const ch = e.channel;
+    ch.onopen = () => ch.send(JSON.stringify({ t: 'audio', on: true }));
+    ch.onmessage = (m) => {
+      out.control++;
+      try {
+        const c = JSON.parse(m.data);
+        if (c.t === 'audio') out.audioOn = c.on;
+        if (c.t === 'media') out.media = c;
+      } catch (err) {}
+    };
+  }
 };
 ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', client: { name: 'chrome-e2e', platform: 'test', app: 'web' }, viewOnly: true, version: 1 }));
 ws.onerror = () => { out.errors.push('websocket error'); finish(); };
@@ -61,7 +84,15 @@ setInterval(async () => {
   st.forEach((r) => {
     if (r.type === 'transport') { out.dtlsState = r.dtlsState; out.dtlsRole = r.dtlsRole || null; out.cipher = r.dtlsCipher || null; }
     if (r.type === 'inbound-rtp' && r.kind === 'video') { out.framesDecoded = r.framesDecoded || 0; out.width = r.frameWidth || 0; out.height = r.frameHeight || 0; }
+    if (r.type === 'inbound-rtp' && r.kind === 'audio') {
+      out.audioPackets = r.packetsReceived || 0;
+      out.audioLost = r.packetsLost || 0;
+      out.audioEnergy = r.totalAudioEnergy || 0;
+      out.audioLevel = Math.max(out.audioLevel, r.audioLevel || 0);
+      const c = r.codecId && st.get(r.codecId);
+      if (c) out.audioCodec = c.mimeType + '/' + c.clockRate + '/' + (c.channels || 1);
+    }
   });
-  if (out.framesDecoded >= 10 && out.control > 0) finish();
+  if (out.framesDecoded >= 10 && out.control > 0 && out.audioPackets >= 100 && out.audioEnergy > 0) finish();
 }, 250);
 </script>

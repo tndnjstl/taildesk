@@ -22,6 +22,10 @@ export interface Settings {
   showStats: boolean;
   /** 터치 컨트롤(특수키 줄 등) 표시. auto = 터치 기기에서만 */
   touchUi: 'auto' | 'on' | 'off';
+  /** (media) 원격 소리 듣기 (연결하면 바로 켬) */
+  audioOn: boolean;
+  /** (media) 원격 소리 볼륨 0~100 */
+  audioVolume: number;
 }
 
 const KEY = 'taildesk.settings';
@@ -36,6 +40,8 @@ const DEFAULTS: Settings = {
   fitMode: 'fit',
   showStats: false,
   touchUi: 'auto',
+  audioOn: true,
+  audioVolume: 100,
 };
 
 let cache: Settings | null = null;
@@ -94,6 +100,13 @@ function toggle(get: () => boolean, set: (v: boolean) => void): HTMLElement {
   input.checked = get();
   input.addEventListener('change', () => set(input.checked));
   return input;
+}
+
+function range(get: () => number, set: (v: number) => void, label: string): HTMLElement {
+  const el = h('input.range', { type: 'range', min: '0', max: '100', step: '1', 'aria-label': label }) as HTMLInputElement;
+  el.value = String(get());
+  el.addEventListener('input', () => set(Number(el.value)));
+  return el;
 }
 
 function select<T extends string>(get: () => T, set: (v: T) => void, opts: [T, string][]): HTMLElement {
@@ -160,6 +173,24 @@ export function settingsPanel(remoteOs?: string): HTMLElement {
       toggle(
         () => s.clipboardSync,
         (v) => updateSettings({ clipboardSync: v }),
+      ),
+    ),
+    h('div.set-group', null, '소리'),
+    row(
+      '원격 소리 듣기',
+      '연결하면 원격 PC 의 소리를 들려줍니다. 도구 막대의 스피커 버튼으로도 켜고 끌 수 있습니다.',
+      toggle(
+        () => s.audioOn,
+        (v) => updateSettings({ audioOn: v }),
+      ),
+    ),
+    row(
+      '볼륨',
+      'iPhone·iPad 는 기기 음량 버튼으로 조절합니다.',
+      range(
+        () => s.audioVolume,
+        (v) => updateSettings({ audioVolume: v }),
+        '원격 소리 볼륨',
       ),
     ),
     h('div.set-group', null, '터치'),

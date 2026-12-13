@@ -1,5 +1,5 @@
 //! GPU 색변환·축소: D3D11 Video Processor 로 BGRA → NV12 (BT.601 제한범위, media 의 CPU 변환과 같은 해석),
-//! NV12 만 CPU 로 읽어와 I420 으로 풀어 인코더에 넘긴다.
+//! NV12 만 CPU 로 읽어 인코더에 넘긴다 ((media) 하드웨어 인코더는 그대로, openh264 는 I420 으로 풀어서).
 //!
 //! CPU 경로(BGRA 8MB 읽기 + 색변환 ~8ms + 축소 ~13ms) 대신 GPU 에서 처리하고 1080p 기준 3MB 만 읽는다.
 //! 어떤 단계든 실패하면 호출자가 CPU 경로로 돌아간다.
@@ -125,8 +125,8 @@ impl GpuConv {
         }
     }
 
-    /// `src`(바탕화면 사본)를 변환해 I420 (Y, U, V 촘촘하게) 으로 돌려준다.
-    pub fn convert(&self, ctx: &ID3D11DeviceContext, reuse: Option<Vec<u8>>) -> anyhow::Result<Vec<u8>> {
+    /// `src`(바탕화면 사본)를 변환해 촘촘한 NV12 (Y 다음 CbCr 교차) 로 돌려준다.
+    pub fn convert_nv12(&self, ctx: &ID3D11DeviceContext, reuse: Option<Vec<u8>>) -> anyhow::Result<Vec<u8>> {
         unsafe {
             let stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -147,21 +147,13 @@ impl GpuConv {
             let base = m.pData as *const u8;
             let mut out = reuse.unwrap_or_default();
             out.resize(w * h * 3 / 2, 0);
-            let (yp, uv) = out.split_at_mut(w * h);
-            let (up, vp) = uv.split_at_mut(w * h / 4);
+            // Y 행들, 이어서 CbCr 행들 (NV12 텍스처는 Y 평면 바로 뒤에 UV 평면, 같은 행 간격)
             for y in 0..h {
-                std::ptr::copy_nonoverlapping(base.add(y * pitch), yp.as_mut_ptr().add(y * w), w);
+                std::ptr::copy_nonoverlapping(base.add(y * pitch), out.as_mut_ptr().add(y * w), w);
             }
             let uvbase = base.add(pitch * h);
-            let cw = w / 2;
             for y in 0..h / 2 {
-                let row = std::slice::from_raw_parts(uvbase.add(y * pitch), w);
-                let ur = &mut up[y * cw..(y + 1) * cw];
-                let vr = &mut vp[y * cw..(y + 1) * cw];
-                for x in 0..cw {
-                    ur[x] = row[x * 2];
-                    vr[x] = row[x * 2 + 1];
-                }
+                std::ptr::copy_nonoverlapping(uvbase.add(y * pitch), out.as_mut_ptr().add(w * h + y * w), w);
             }
             ctx.Unmap(&self.staging, 0);
             Ok(out)

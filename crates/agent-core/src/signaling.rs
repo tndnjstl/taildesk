@@ -40,11 +40,13 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use webrtc::rtcp::receiver_report::ReceiverReport;
+use webrtc::rtcp::sender_report::SenderReport;
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
 use webrtc::track::track_local::TrackLocal;
 
-use crate::core::{new_session_id, quality_msg, Core, SessionMsg};
+use crate::core::{new_session_id, Core, SessionMsg};
 use crate::files::{file_task, FileMsg};
 use crate::fsmgr::{fs_task, FsIn};
 use crate::rtc::{candidate_address, first_mid};
@@ -206,6 +208,7 @@ async fn run_io(core: Arc<Core>, wtx: SigSink, mut wrx: SigStream, ip: IpAddr, r
     pc.file_task.abort();
     pc.fs_task.abort();
     pc.rtcp_task.abort();
+    pc.audio_rtcp_task.abort();
     pc.ctl_task.abort();
     for r in pc.readers.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         r.abort();
@@ -221,6 +224,8 @@ struct Peer {
     /// 파일 관리자 (fs 채널)
     fs_task: tokio::task::JoinHandle<()>,
     rtcp_task: tokio::task::JoinHandle<()>,
+    /// (media) 소리 송신기의 RTCP 읽기 (읽어 줘야 인터셉터가 돈다)
+    audio_rtcp_task: tokio::task::JoinHandle<()>,
     readers: Readers,
 }
 
@@ -324,20 +329,38 @@ async fn setup_pc(core: &Arc<Core>, id: &str, ev_tx: mpsc::UnboundedSender<Ev>) 
         .await?;
     // PLI/FIR → 키프레임. 송신이 시작되지 않은 채 닫히면 read_rtcp 가 영영 안 끝날 수 있으므로
     // (webrtc-rs Notify 경쟁) 세션이 끝날 때 직접 abort 한다.
+    // (media) 수신 보고(RR)의 영상 SSRC 블록 → 자동 화질
     let sender = tr.sender().await;
+    let video_ssrc = sender.get_parameters().await.encodings.first().map(|e| e.ssrc);
     let rtcp_task = {
         let core = core.clone();
+        let id = id.to_string();
         tokio::spawn(async move {
             while let Ok((pkts, _)) = sender.read_rtcp().await {
                 for p in pkts {
                     let any = p.as_any();
                     if any.is::<PictureLossIndication>() || any.is::<FullIntraRequest>() {
                         core.request_keyframe();
+                    } else if let Some(rr) = any.downcast_ref::<ReceiverReport>() {
+                        for r in rr.reports.iter().filter(|r| Some(r.ssrc) == video_ssrc) {
+                            core.report_rtcp(&id, r);
+                        }
+                    } else if let Some(sr) = any.downcast_ref::<SenderReport>() {
+                        for r in sr.reports.iter().filter(|r| Some(r.ssrc) == video_ssrc) {
+                            core.report_rtcp(&id, r);
+                        }
                     }
                 }
             }
         })
     };
+    // (media) 소리: 세션 전용 트랙 (소리를 켰을 때만 패킷이 간다). 구버전 클라는 m=audio 를 받기만 하고 무시한다.
+    let audio_track: Arc<dyn TrackLocal + Send + Sync> = core.viewer_audio_track(id).ok_or_else(|| anyhow::anyhow!("세션 없음"))?;
+    let atr = pc
+        .add_transceiver_from_track(audio_track, Some(RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Sendonly, send_encodings: vec![] }))
+        .await?;
+    let audio_sender = atr.sender().await;
+    let audio_rtcp_task = tokio::spawn(async move { while audio_sender.read_rtcp().await.is_ok() {} });
 
     let ordered = || Some(RTCDataChannelInit { ordered: Some(true), ..Default::default() });
     let input = pc.create_data_channel(DC_INPUT, ordered()).await?;
@@ -410,7 +433,7 @@ async fn setup_pc(core: &Arc<Core>, id: &str, ev_tx: mpsc::UnboundedSender<Ev>) 
     let (ctx, crx) = mpsc::channel(CTL_QUEUE);
     let stalled = Arc::new(AtomicBool::new(false));
     let ctl_task = tokio::spawn(ctl_sender(control, crx, stalled.clone()));
-    Ok(Peer { pc, ctl: CtlOut { tx: ctx, stalled }, ctl_task, file_task, fs_task, rtcp_task, readers })
+    Ok(Peer { pc, ctl: CtlOut { tx: ctx, stalled }, ctl_task, file_task, fs_task, rtcp_task, audio_rtcp_task, readers })
 }
 
 /// 원격 후보 걸러내기: 빈 후보·mDNS(.local)·허용되지 않은 주소는 버린다.
@@ -640,7 +663,11 @@ fn send_initial(core: &Arc<Core>, id: &str, dc: &CtlOut, known: &mut HashSet<Str
     dc.send(&AgentControl::Displays { list, current });
     dc.send(&AgentControl::Sessions { list: core.sessions(), self_id: id.to_string() });
     dc.send(&AgentControl::State { state: core.desktop_state() });
-    dc.send(&quality_msg(core.encoding()));
+    dc.send(&core.quality());
+    // (media) 인코더·자동 화질·소리 상태
+    let media = core.media_status();
+    dc.send(&AgentControl::Audio { on: false, available: media.audio });
+    dc.send(&AgentControl::Media(media));
     let (shape, pos) = core.cursor();
     if let Some(shape) = shape {
         send_cursor(dc, &shape, known);
@@ -679,7 +706,7 @@ fn handle_control(core: &Arc<Core>, id: &str, dc: &CtlOut, data: &[u8]) -> Optio
             }
         }
         ClientControl::Kf => core.request_keyframe(),
-        ClientControl::Quality { max_bitrate, max_fps, scale } => core.set_quality(max_bitrate, max_fps, scale),
+        ClientControl::Quality { max_bitrate, max_fps, scale, auto } => core.set_quality(max_bitrate, max_fps, scale, auto),
         ClientControl::Kick { id: target } => {
             let me = core.session(id);
             let by = me.map(|m| who(&m.device, &m.user)).unwrap_or_else(|| "다른 사용자".into());
@@ -693,6 +720,10 @@ fn handle_control(core: &Arc<Core>, id: &str, dc: &CtlOut, data: &[u8]) -> Optio
             dc.send(&AgentControl::ViewOnly { on: core.is_view_only(id) });
         }
         ClientControl::Ping { ts } => dc.send(&AgentControl::Pong { ts }),
+        ClientControl::Audio { on } => {
+            let (on, available) = core.set_audio(id, on);
+            dc.send(&AgentControl::Audio { on, available });
+        }
         ClientControl::Chat { text } => {
             if let Err(e) = core.chat_from_viewer(id, &text) {
                 tracing::debug!("채팅 무시: {e}");

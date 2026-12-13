@@ -3,9 +3,10 @@ import { desktopStateText, openModal } from '../dashboard';
 import { copyText, h, svg, toast } from '../dom';
 import { native } from '../env';
 import { I, DEFAULT_CURSOR } from '../icons';
-import type { ActionKind, AgentControl, DesktopState, DisplayInfo, HostInfo, InputEvent, SessionInfo, ClientControl } from '../proto';
+import type { ActionKind, AgentControl, DesktopState, DisplayInfo, HostInfo, InputEvent, MediaStatus, SessionInfo, ClientControl } from '../proto';
 import { RemoteSession, type Status } from '../session';
 import { onSettings, settings, settingsPanel, touchUiActive, updateSettings } from '../settings';
+import { RemoteAudio } from './audio';
 import { ChatPanel, type ChatMsg } from './chat';
 import { ClipImages } from './clipimage';
 import { FileManager } from './fileman';
@@ -32,6 +33,20 @@ export interface Quality {
   maxBitrate: number;
   maxFps: number;
   scale: number;
+  /** 자동 화질 (maxBitrate·maxFps 는 상한) */
+  auto: boolean;
+}
+
+/** (media) 도구 막대 소리 버튼 상태 */
+export interface AudioUi {
+  /** 에이전트가 소리 트랙을 보냄 (구버전이면 버튼 숨김) */
+  shown: boolean;
+  /** 원격 PC 가 소리를 보낼 수 있음 */
+  available: boolean;
+  on: boolean;
+  /** 브라우저가 자동재생을 막음 → 화면을 한 번 누르면 재생 */
+  blocked: boolean;
+  why: string;
 }
 
 export interface Stats {
@@ -47,6 +62,10 @@ export interface Stats {
   framesDecoded: number;
   path: string;
   codec: string;
+  /** (media) 소리 수신 kbps·레벨(0~1)·손실 패킷 */
+  audioKbps: number;
+  audioLevel: number;
+  audioLost: number;
 }
 
 const KEEP_LOCAL_MS = 400;
@@ -79,6 +98,13 @@ export class Viewer {
   selfId = '';
   dstate: DesktopState | null = null;
   quality: Quality | null = null;
+  /** (media) 에이전트의 인코딩·소리 상태 */
+  media: MediaStatus | null = null;
+  /** (media) 원격 PC 가 소리를 보낼 수 있나 (모르면 null) */
+  audioAvailable: boolean | null = null;
+  readonly audio: RemoteAudio;
+  /** 이번 control 채널로 보낸 audio on/off (null = 아직) */
+  private audioSent: boolean | null = null;
   viewOnly: boolean;
   remoteClip = '';
   remoteClipUnread = false;
@@ -105,8 +131,10 @@ export class Viewer {
   private panT = 0;
 
   touchUi: boolean;
-  stats: Stats = { fps: 0, kbps: 0, width: 0, height: 0, rtt: 0, iceRtt: 0, lost: 0, decodeMs: 0, jitterMs: 0, framesDecoded: 0, path: '', codec: '' };
+  stats: Stats = { fps: 0, kbps: 0, width: 0, height: 0, rtt: 0, iceRtt: 0, lost: 0, decodeMs: 0, jitterMs: 0, framesDecoded: 0, path: '', codec: '', audioKbps: 0, audioLevel: 0, audioLost: 0 };
   private prevBytes = 0;
+  private prevAudioBytes = 0;
+  private prevAudioAt = 0;
   private prevStatsAt = 0;
   private gotFrame = false;
   private lastKfReq = 0;
@@ -156,11 +184,16 @@ export class Viewer {
     this.el = h('div.viewer', null, this.stage, this.badges, this.statsEl, this.overlay, this.dropZone);
     root.replaceChildren(this.el);
 
+    this.audio = new RemoteAudio(() => this.toolbar?.update());
+    this.audio.setVolume(settings().audioVolume);
+    this.audio.setWanted(settings().audioOn);
+
     this.session = new RemoteSession(key, viewOnly, {
       status: (s, d) => this.onStatus(s, d),
       welcome: (w) => this.onWelcome(w.host, w.you),
       control: (m) => this.onControl(m),
       stream: (s) => this.onStream(s),
+      audio: (s) => this.audio.attach(s),
       ready: () => this.onReady(),
       rtt: (ms) => {
         this.stats.rtt = ms;
@@ -269,6 +302,7 @@ export class Viewer {
           this.softkeys.refresh();
         }
         this.statsEl.hidden = !s.showStats;
+        this.syncAudio();
         this.layout();
         this.toolbar.update();
       }),
@@ -308,6 +342,7 @@ export class Viewer {
     void this.wakeLock?.release().catch(() => {});
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
     this.video.srcObject = null;
+    this.audio.detach();
   }
 
   // ── 입력 송신 ─────────────────────────────────────────────
@@ -451,6 +486,7 @@ export class Viewer {
     }
     if (s !== 'connected') this.gotFrame = false;
     if (s === 'reconnecting' || s === 'kicked') {
+      this.audioSent = null;
       this.keyboard.reset();
       this.mouse.reset();
       this.softkeys.resetModifiers();
@@ -471,6 +507,10 @@ export class Viewer {
     // 차단 상태는 접속 때 다시 알려 준다 (켜져 있을 때만)
     this.inputBlocked = null;
     this.dstate = host.state;
+    if (host.media) {
+      this.media = host.media;
+      this.audioAvailable = host.media.audio;
+    }
     this.viewOnly = you.viewOnly;
     this.session.viewOnly = you.viewOnly;
     document.title = `${host.name || this.key} — TailDesk`;
@@ -483,7 +523,44 @@ export class Viewer {
   private onReady(): void {
     // 이전에 붙여넣은 것 등은 다시 보내지 않음. 첫 프레임이 안 오면 키프레임 요청
     this.requestKeyframe(true);
+    // (media) 소리: 새 control 채널마다 다시 알린다 (기본 켬)
+    this.audioSent = null;
+    this.syncAudio();
     this.toolbar.update();
+  }
+
+  // ── 소리 (media) ─────────────────────────────────────────
+
+  /** 설정(audioOn·audioVolume)을 재생 요소와 에이전트에 맞춘다. 같은 값은 다시 보내지 않음 */
+  private syncAudio(): void {
+    const s = settings();
+    this.audio.setVolume(s.audioVolume);
+    this.audio.setWanted(s.audioOn);
+    if (!this.session.offerHasAudio || !this.session.channelsOpen || this.audioSent === s.audioOn) return;
+    if (this.control({ t: 'audio', on: s.audioOn })) this.audioSent = s.audioOn;
+  }
+
+  /** 소리 켜기/끄기 (도구 막대 버튼 — 사용자 동작 안이라 자동재생 잠금도 같이 풀림) */
+  setAudio(on: boolean): void {
+    if (on && this.audioAvailable === false) {
+      toast(this.audioUi().why || '원격 PC 가 소리를 보낼 수 없습니다', { level: 'warn' });
+      return;
+    }
+    updateSettings({ audioOn: on });
+    // 이미 켜져 있었는데 막혀 있던 경우 (같은 값이라 설정 리스너가 아무것도 안 함)
+    if (on) this.audio.apply();
+  }
+
+  audioUi(): AudioUi {
+    const shown = this.session.offerHasAudio;
+    const available = this.audioAvailable !== false;
+    const on = settings().audioOn;
+    const src = this.media?.audioSource || '';
+    let why = '';
+    if (!available) why = `원격 PC 가 소리를 보낼 수 없습니다${src ? ` (${src})` : ''}`;
+    else if (on && this.audio.blocked) why = '브라우저가 소리 재생을 막았습니다 — 화면을 한 번 누르면 들립니다';
+    else why = on ? `소리 끄기${src ? ` — ${src}` : ''}` : '소리 켜기';
+    return { shown, available, on: on && available, blocked: on && available && this.audio.blocked, why };
   }
 
   private onStream(stream: MediaStream): void {
@@ -539,9 +616,21 @@ export class Viewer {
         this.renderOverlay(this.session.status, '');
         break;
       case 'quality':
-        this.quality = { maxBitrate: m.maxBitrate, maxFps: m.maxFps, scale: m.scale };
+        this.quality = { maxBitrate: m.maxBitrate, maxFps: m.maxFps, scale: m.scale, auto: !!m.auto };
         this.toolbar.update();
         break;
+      case 'audio':
+        this.audioAvailable = m.available;
+        this.toolbar.update();
+        break;
+      case 'media': {
+        const { t: _t, ...media } = m;
+        this.media = media;
+        if (this.audioAvailable === null) this.audioAvailable = media.audio;
+        this.toolbar.update();
+        if (!this.statsEl.hidden) this.renderStats();
+        break;
+      }
       case 'viewOnly':
         this.viewOnly = m.on;
         this.session.viewOnly = m.on;
@@ -652,11 +741,13 @@ export class Viewer {
     }
     const now = performance.now();
     let inbound: Record<string, number | string> | null = null;
+    let audioIn: Record<string, number | string> | null = null;
     let pair: Record<string, number | string> | null = null;
     const byId = new Map<string, Record<string, number | string>>();
     report.forEach((r: Record<string, number | string>) => {
       byId.set(r.id as string, r);
       if (r.type === 'inbound-rtp' && r.kind === 'video') inbound = r;
+      if (r.type === 'inbound-rtp' && r.kind === 'audio') audioIn = r;
       if (r.type === 'candidate-pair' && (r.nominated || r.selected) && r.state === 'succeeded') pair = r;
     });
     const st = this.stats;
@@ -685,6 +776,15 @@ export class Viewer {
       const codec = ib.codecId ? byId.get(String(ib.codecId)) : undefined;
       st.codec = codec ? String(codec.mimeType || '').replace('video/', '') : '';
     }
+    if (audioIn) {
+      const ai = audioIn as Record<string, number | string>;
+      const bytes = Number(ai.bytesReceived || 0);
+      if (this.prevAudioAt) st.audioKbps = Math.max(0, ((bytes - this.prevAudioBytes) * 8) / (now - this.prevAudioAt));
+      this.prevAudioBytes = bytes;
+      this.prevAudioAt = now;
+      st.audioLevel = Number(ai.audioLevel || 0);
+      st.audioLost = Number(ai.packetsLost || 0);
+    }
     if (pair) {
       const p = pair as Record<string, number | string>;
       st.iceRtt = Number(p.currentRoundTripTime || 0) * 1000;
@@ -701,6 +801,9 @@ export class Viewer {
   private renderStats(): void {
     const s = this.stats;
     const q = this.quality;
+    const m = this.media;
+    const au = this.audioUi();
+    const audioText = !au.shown ? '-' : !au.available ? '없음' : !au.on ? '꺼짐' : au.blocked ? '재생 막힘 (화면을 누르세요)' : `${s.audioKbps.toFixed(0)} kbps · 레벨 ${Math.round(s.audioLevel * 100)}%${s.audioLost ? ` · 손실 ${s.audioLost}` : ''}`;
     const lines: [string, string][] = [
       ['해상도', s.width ? `${s.width}×${s.height}` : '-'],
       ['FPS', s.fps ? s.fps.toFixed(0) : '0'],
@@ -710,7 +813,11 @@ export class Viewer {
       ['지터버퍼', `${s.jitterMs.toFixed(0)} ms`],
       ['손실 패킷', String(s.lost)],
       ['코덱', s.codec || '-'],
-      ['설정 품질', q ? `${(q.maxBitrate / 1e6).toFixed(1)}M · ${q.maxFps}fps · ×${q.scale}` : '-'],
+      ['설정 품질', q ? `${q.auto ? '자동 · 최대 ' : ''}${(q.maxBitrate / 1e6).toFixed(1)}M · ${q.maxFps}fps · ×${q.scale}` : '-'],
+      ['목표', m && m.targetBitrate ? `${Math.round(m.targetBitrate / 1000)} kbps · ${m.targetFps}fps${m.auto ? ' (자동)' : ''}` : '-'],
+      ['인코더', m && m.videoEncoder ? `${m.videoEncoder} (${m.hardware ? '하드웨어' : '소프트웨어'})` : '-'],
+      ['망 손실·RTT', m ? `${(m.loss * 100).toFixed(1)}% · ${m.rttMs} ms (RTCP)` : '-'],
+      ['소리', audioText],
       ['경로', s.path || '-'],
     ];
     this.statsEl.replaceChildren(...lines.map(([k, v]) => h('div.st', null, h('span.k', null, k), h('span.v', null, v))));
