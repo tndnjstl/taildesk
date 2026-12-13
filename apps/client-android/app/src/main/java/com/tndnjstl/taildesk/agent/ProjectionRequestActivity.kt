@@ -52,7 +52,9 @@ class ProjectionRequestActivity : Activity() {
         if (resultCode == RESULT_OK && data != null) {
             AgentService.giveProjection(this, resultCode, data)
         } else {
-            Toast.makeText(this, "화면 공유를 허용하지 않았습니다 — 원격에서 화면이 보이지 않습니다", Toast.LENGTH_LONG).show()
+            val msg = if (InputService.instance != null) "화면 공유를 허용하지 않았습니다 — 원격에서는 저속 화면(초당 약 2장)만 보입니다"
+            else "화면 공유를 허용하지 않았습니다 — 원격에서 화면이 보이지 않습니다"
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
         }
         finish()
     }

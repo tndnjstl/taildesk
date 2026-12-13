@@ -10,13 +10,13 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use taildesk_agent_core::{AgentConfig, DesktopLink};
-use taildesk_proto::{DesktopCommand, DesktopEvent, DesktopState, DisplayInfo, ImageFormat, Screenshot, SessionInfo};
+use taildesk_proto::{DesktopCommand, DesktopEvent, DesktopState, DisplayInfo, ImageFormat, RemoteAction, Screenshot, SessionInfo, UserDirs};
 use tokio::sync::{mpsc, watch};
 
 use crate::events::KotlinEvent;
 use crate::frames::FrameAssembler;
 use crate::input::InputMapper;
-use crate::ops::{Op, OpQueue, Polled};
+use crate::ops::{GlobalAction, Op, OpQueue, Polled};
 
 /// 코어가 오류로 끝났을 때 다시 시작하기까지 (처음 → 최대)
 const BACKOFF_FIRST: Duration = Duration::from_secs(3);
@@ -446,14 +446,86 @@ fn handle_command(sh: &Shared, mapper: &mut InputMapper, evt_tx: &mpsc::Unbounde
             let _ = evt_tx.send(DesktopEvent::DownloadDir { req, path });
         }
         DesktopCommand::Shutdown => tracing::debug!("코어 종료 명령"),
+        // ── 파일 관리자·원격 동작 (features): 기다리게 하지 말고 바로 답한다 ──
+        DesktopCommand::GetUserDirs { req } => {
+            let _ = evt_tx.send(DesktopEvent::UserDirs { req, dirs: Some(user_dirs(sh)) });
+        }
+        DesktopCommand::Trash { req, .. } => {
+            let _ = evt_tx.send(DesktopEvent::TrashDone { req, error: Some("안드로이드 폰에는 휴지통이 없습니다 — 지우려면 삭제를 쓰세요".into()) });
+        }
+        DesktopCommand::Action { req, action } => {
+            let result = action_result(q, action);
+            let _ = evt_tx.send(DesktopEvent::ActionResult { req, result });
+        }
         #[allow(unreachable_patterns)]
         other => tracing::debug!("처리하지 않는 명령: {other:?}"),
     }
 }
 
+/// 원격 동작: 화면 잠그기는 접근성 전역 동작으로, 나머지는 폰에서 할 수 없다고 바로 답한다.
+fn action_result(q: &OpQueue, action: RemoteAction) -> Result<String, String> {
+    #[allow(unreachable_patterns)]
+    match action {
+        RemoteAction::LockScreen => {
+            q.push(Op::Global { a: GlobalAction::LockScreen });
+            Ok("폰 화면을 잠갔습니다 (접근성 서비스 'TailDesk 원격 조작'이 켜져 있어야 합니다)".into())
+        }
+        RemoteAction::BlockInput { .. } => Err("안드로이드 폰에서는 입력 차단을 지원하지 않습니다".into()),
+        RemoteAction::RestartAgent => Err("폰 에이전트는 원격으로 다시 시작할 수 없습니다 — 폰의 TailDesk 앱에서 '원격 허용'을 껐다 켜세요".into()),
+        _ => Err("안드로이드 폰에서는 지원하지 않는 동작입니다".into()),
+    }
+}
+
+/// 파일 관리자 시작 위치: 공용 저장소(/storage/emulated/0) 와 그 아래 다운로드·문서.
+/// 받은 파일 폴더(Download/TailDesk)는 앱이 만든 것이라 항상 읽고 쓸 수 있다.
+fn user_dirs(sh: &Shared) -> UserDirs {
+    use std::path::Path;
+    let dl = sh.download_dir.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    let storage = "/storage/emulated/0";
+    let home = if Path::new(storage).is_dir() {
+        storage.to_string()
+    } else {
+        Path::new(&dl).parent().and_then(|p| p.parent()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| dl.clone())
+    };
+    let sub = |n: &str| {
+        let p = Path::new(&home).join(n);
+        if p.is_dir() {
+            p.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        }
+    };
+    let downloads = if !dl.is_empty() && Path::new(&dl).is_dir() { dl.clone() } else { sub("Download") };
+    let documents = sub("Documents");
+    let user = sh.cache.lock().unwrap_or_else(|e| e.into_inner()).state.as_ref().map(|s| s.user.clone()).unwrap_or_default();
+    UserDirs { user, home, desktop: String::new(), documents, downloads }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feature_commands_answer_right_away() {
+        let a = Agent::new();
+        a.shared.queue.reopen();
+        *a.shared.download_dir.lock().unwrap() = Some("/nonexistent/Download/TailDesk".into());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut m = InputMapper::default();
+        handle_command(&a.shared, &mut m, &tx, DesktopCommand::GetUserDirs { req: 1 });
+        handle_command(&a.shared, &mut m, &tx, DesktopCommand::Trash { req: 2, paths: vec!["/x".into()] });
+        handle_command(&a.shared, &mut m, &tx, DesktopCommand::Action { req: 3, action: RemoteAction::LockScreen });
+        handle_command(&a.shared, &mut m, &tx, DesktopCommand::Action { req: 4, action: RemoteAction::BlockInput { on: true } });
+        match rx.try_recv().unwrap() {
+            DesktopEvent::UserDirs { req: 1, dirs: Some(d) } => assert!(!d.home.is_empty(), "{d:?}"),
+            e => panic!("{e:?}"),
+        }
+        assert!(matches!(rx.try_recv().unwrap(), DesktopEvent::TrashDone { req: 2, error: Some(_) }));
+        assert!(matches!(rx.try_recv().unwrap(), DesktopEvent::ActionResult { req: 3, result: Ok(_) }));
+        assert!(matches!(rx.try_recv().unwrap(), DesktopEvent::ActionResult { req: 4, result: Err(_) }));
+        // 화면 잠그기는 접근성 전역 동작으로 Kotlin 에 간다
+        assert_eq!(a.poll(Duration::from_millis(10)), Polled::Op(Op::Global { a: GlobalAction::LockScreen }));
+    }
 
     #[test]
     fn stopped_agent_is_inert() {

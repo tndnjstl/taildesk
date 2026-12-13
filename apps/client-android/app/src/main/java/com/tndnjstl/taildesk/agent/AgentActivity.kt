@@ -385,7 +385,7 @@ class AgentActivity : Activity() {
         val who = AgentService.instance?.who(s) ?: s.optString("device").ifEmpty { s.optString("addr") }
         info.addView(text(who, 15f, FG, true))
         val client = s.optJSONObject("client")
-        val app = if (s.optString("kind") == "ai") "AI (CLI/API)" else client?.optString("name").orEmpty().ifEmpty { client?.optString("app").orEmpty() }
+        val app = if (s.optString("kind") == "ai") "CLI/API" else client?.optString("name").orEmpty().ifEmpty { client?.optString("app").orEmpty() }
         val since = s.optLong("since")
         val sub = listOfNotNull(
             app.takeIf { it.isNotEmpty() },

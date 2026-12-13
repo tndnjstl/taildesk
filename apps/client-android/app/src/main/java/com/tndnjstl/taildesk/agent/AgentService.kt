@@ -291,7 +291,8 @@ class AgentService : Service() {
             return
         }
         thread(name = "td-start") {
-            val name = DeviceInfo.tailnetName(this)
+            // 테일넷 이름(MagicDNS)을 못 알아내면 폰의 '디바이스 이름' (그래야 info·대시보드에 "localhost" 로 안 나온다)
+            val name = DeviceInfo.tailnetName(this) ?: DeviceInfo.deviceName(this)
             val err = NativeAgent.nativeStart(
                 AgentPrefs.port(this), name, DeviceInfo.osVersion(), DeviceInfo.downloadDir(this), AgentPrefs.allowAnyIp(this),
             )
