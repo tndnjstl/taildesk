@@ -130,8 +130,9 @@ cat > "$PLIST" <<PLIST
   <key>AssociatedBundleIdentifiers</key><string>${LABEL}</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <!-- 비정상 종료가 반복돼도 30초에 한 번보다 자주 띄우지 않음 (코어 오류는 에이전트 안에서 점점 늦게 재시도) -->
-  <key>ThrottleInterval</key><integer>30</integer>
+  <!-- 꺼지면(정상 종료·비정상 종료·macOS 권한 변경으로 강제 종료 모두) 다시 띄움. 막 뜬 직후 죽기를 반복해도 10초에 한 번까지만
+       (코어 오류는 에이전트 안에서 점점 늦게 재시도, 응답이 1분 넘게 멈추면 에이전트가 스스로 끝내 여기서 다시 띄움) -->
+  <key>ThrottleInterval</key><integer>10</integer>
   <key>ProcessType</key><string>Interactive</string>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
   <key>StandardOutPath</key><string>${LOG}</string>

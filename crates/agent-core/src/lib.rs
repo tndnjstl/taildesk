@@ -12,6 +12,7 @@
 //! - AI/CLI 용 HTTP API (screenshot/input/clipboard)
 //! - 내장 웹 클라이언트(`client/dist`) 제공
 //! - (설정 시) TailDesk 서버에 상시 연결: 기기 등록·접속 기록 보고·서버 경유 시그널링·TURN 자격 ([`AgentConfig::server`])
+//! - 자기 감시 [`watchdog`]: 맥·윈도우 에이전트가 켠다. 응답이 1분 넘게 없으면 프로세스를 끝내 launchd·SCM 이 다시 띄우게
 //!
 //! 규약은 `taildesk-proto`, 설명은 `docs/PROTOCOL.md`·`docs/DESIGN.md`.
 //!
@@ -51,6 +52,7 @@ mod sysinfo;
 mod tailscale;
 pub mod testclient;
 pub mod testdesk;
+pub mod watchdog;
 mod web;
 mod zipw;
 

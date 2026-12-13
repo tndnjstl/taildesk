@@ -124,17 +124,28 @@ RustDesk 의 hbbs(랑데부)+hbbr(릴레이)를 내 테일넷 안에서. 바이�
 - 데이터 폴더(`~/taildesk/server/data`): `turn-secret`(처음 실행 때 생성, 0600), `history.jsonl`, `devices.json`, `download/`.
 - 보안: 테일넷 주소·루프백에만 바인드(tailscaled 가 늦게 떠도 IP_FREEBIND), 모든 HTTP/WS 요청과 TURN 패킷의 원격 주소를 다시 확인.
 
+## 에이전트가 꺼지지 않게 (맥·윈도우)
+
+| 경우 | 맥 | 윈도우 |
+|---|---|---|
+| 프로세스가 죽음(충돌·강제 종료·macOS 권한 변경) | launchd `KeepAlive`(정상 종료도 다시 띄움, 막 뜬 직후 반복은 10초에 한 번) | SCM 실패 동작: 2초·5초·15초 뒤 재시작, 그 뒤로도 15초마다 |
+| 살아 있는데 응답이 멈춤 | 자기 감시(`agent_core::watchdog`): 20초마다 루프백 `/api/info`, 3번 연속 없으면 종료 코드 70 으로 끝냄 → 위가 다시 띄움 | 같음 + 예약 작업 `ensure` 가 약 6분 넘게 응답이 없으면 프로세스를 끝냄(통째 멈춤 대비) |
+| 서비스·작업이 멈춰 있음 | 로그인하면 LaunchAgent 가 자동으로 뜸 | 예약 작업 `ensure` 가 2분 안에 시작 ('사용 안 함'으로 바꾼 경우는 그대로) |
+
+자기 감시는 시작 뒤 60초 동안은 보지 않고, 잠자기 등으로 벽시계가 건너뛰면 새로 센다. 안드로이드는 쓰지 않는다(앱을 끝내면 화면 공유 동의가 풀림).
+
 ## 윈도우 에이전트 (agent-win)
 
 `taildesk-agent.exe` 하나에 하위 명령:
 
 | 명령 | 설명 |
 |---|---|
-| `install` | `C:\Program Files\TailDesk\` 로 복사(자신 + `taildesk.exe`), 서비스 `TailDesk` 생성(자동 시작, LocalSystem), 방화벽 규칙(47800/TCP·UDP 프로그램 규칙, remoteip=100.64.0.0/10,fd7a:115c:a1e0::/48), 시스템 PATH 추가, `SoftwareSASGeneration=1`, 시작 |
+| `install` | `C:\Program Files\TailDesk\` 로 복사(자신 + `taildesk.exe`), 서비스 `TailDesk` 생성(자동 시작, LocalSystem, 실패 시 재시작), 방화벽 규칙(47800/TCP·UDP 프로그램 규칙, remoteip=100.64.0.0/10,fd7a:115c:a1e0::/48), 시스템 PATH 추가, `SoftwareSASGeneration=1`, 감시 예약 작업 `TailDesk Watchdog`, 시작 |
 | `uninstall` | 위를 되돌림 |
 | `service` | SCM 이 실행 (직접 실행 X) |
 | `helper --pipe <이름>` | 서비스가 콘솔 세션에 띄우는 헬퍼 |
 | `run` | 디버그: 콘솔 앱으로 코어 + 같은 프로세스 캡처 |
+| `ensure` | 감시 예약 작업이 SYSTEM 으로 2분마다 실행: 서비스가 멈춰 있으면 시작, 3번 연속(약 6분) 응답이 없으면 서비스 프로세스를 끝내 SCM 이 다시 띄움 (설치·제거 중엔 쉼, 로그 `watchdog.log`) |
 
 - **서비스(LocalSystem, 세션 0)**: agent-core 실행, 네트워크·WebRTC 담당. `WTSGetActiveConsoleSessionId` 를 감시해
   콘솔 세션이 바뀌면(사용자 전환·로그아웃·로그인) 헬퍼를 새로 띄운다.

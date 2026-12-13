@@ -136,6 +136,7 @@ pub fn init_console() {
 }
 
 /// (media) `run --log 파일`: 콘솔(stderr)과 파일 양쪽 — console-run 으로 띄우면 stderr 가 안 보여서
+#[cfg_attr(not(feature = "core"), allow(dead_code))]
 pub fn init_console_file(path: &std::path::Path) {
     let w = FileWriter(Arc::new(Mutex::new(Rotating::open(path.to_path_buf()))));
     let _ = tracing_subscriber::registry()

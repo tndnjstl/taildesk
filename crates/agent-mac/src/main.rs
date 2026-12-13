@@ -186,7 +186,8 @@ mod mac {
     }
 
     /// 에이전트 본체 (tokio 런타임). 코어가 오류로 끝나면 같은 프로세스 안에서 점점 늦게 다시 시도한다
-    /// (launchd KeepAlive 로 인한 빠른 재시작 반복을 피함).
+    /// (launchd KeepAlive 로 인한 빠른 재시작 반복을 피함). 다만 1분 넘게 응답이 없으면 자기 감시가
+    /// 프로세스를 끝내 launchd 가 새로 띄운다 ([`taildesk_agent_core::watchdog`]).
     #[cfg(feature = "core")]
     fn run_agent(args: Args) {
         let st = crate::perms::status();
@@ -221,6 +222,8 @@ mod mac {
             cfg.tailscale_bin = Some(t.into());
         }
 
+        // 프로세스는 살아 있는데 응답이 멈추면 끝낸다 → launchd KeepAlive 가 다시 띄움
+        let watchdog = taildesk_agent_core::watchdog::start(cfg.port);
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("td-tokio").build().expect("tokio 런타임");
         rt.block_on(async move {
             // 플랫폼 ↔ (코어 실행마다 바뀌는) 링크 사이 중계
@@ -315,6 +318,7 @@ mod mac {
             platform.reset();
             tokio::time::sleep(Duration::from_millis(300)).await;
         });
+        drop(watchdog);
         tracing::info!("에이전트 종료");
         std::process::exit(0);
     }

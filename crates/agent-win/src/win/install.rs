@@ -2,17 +2,20 @@
 //!
 //! install: `C:\Program Files\TailDesk\` 에 taildesk-agent.exe·taildesk.exe 복사 (그 폴더의 다른 파일은 건드리지 않음),
 //! 서비스 `TailDesk`(자동 시작, LocalSystem, 실패 시 재시작), 방화벽 인바운드(테일넷 대역만), 시스템 PATH,
-//! `SoftwareSASGeneration=1`, 시작. 이미 설치돼 있으면 정지 → 교체 → 시작(업그레이드).
+//! `SoftwareSASGeneration=1`, 예약 작업 `TailDesk Watchdog`(SYSTEM, 2분마다 [`ensure`]), 시작.
+//! 이미 설치돼 있으면 정지 → 교체 → 시작(업그레이드). 설치·제거 중에는 `ensure` 가 서비스를 건드리지 않는다.
 //! uninstall: 위를 모두 되돌림.
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context};
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DISABLED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE, LPARAM, WPARAM,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows::Win32::System::Services::{
@@ -45,6 +48,15 @@ const ENV_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environ
 /// shells 담당의 윈도우 클라이언트 (install 은 절대 건드리지 않고, uninstall 때만 지운다)
 const CLIENT_DIR: &str = "Client";
 const CLIENT_LNK: &str = r"Microsoft\Windows\Start Menu\Programs\TailDesk.lnk";
+/// 감시 예약 작업 (작업 스케줄러 루트, 폴더 없이 — 제거 때 흔적이 안 남게)
+const TASK_NAME: &str = "TailDesk Watchdog";
+const ENSURE_EVERY_MIN: u32 = 2;
+/// `ensure` 가 연속 이만큼 응답 없음을 보면 서비스 프로세스를 끝낸다 (2분 간격 → 약 6분)
+const HANG_CHECKS: u32 = 3;
+/// HKLM\SOFTWARE\TailDesk 값: 설치·제거가 끝나는 시각(유닉스 초). 그 전까지 `ensure` 는 쉰다.
+const MAINT_VALUE: &str = "MaintenanceUntil";
+/// HKLM\SOFTWARE\TailDesk 값: `ensure` 가 본 연속 응답 없음 횟수
+const HANG_VALUE: &str = "WatchdogHangCount";
 
 struct Sc(SC_HANDLE);
 impl Drop for Sc {
@@ -355,6 +367,7 @@ pub fn install(args: &[String]) -> anyhow::Result<()> {
     let agent = dir.join(AGENT_EXE);
     println!("TailDesk 설치 → {}", dir.display());
     std::fs::create_dir_all(&dir).with_context(|| format!("{} 만들기 — 관리자 권한 필요", dir.display()))?;
+    let _maint = Maintenance::begin();
 
     let scm = scm()?;
     let existing = open_service(&scm)?;
@@ -442,6 +455,12 @@ pub fn install(args: &[String]) -> anyhow::Result<()> {
     sas_policy_set()?;
     println!("· SoftwareSASGeneration 정책 (Ctrl+Alt+Del)");
     std::fs::create_dir_all(super::util::log_dir()).ok();
+    // --no-start 면 감시 작업도 꺼 둔다 (안 그러면 2분 안에 감시가 서비스를 시작함)
+    match task_install(&agent, !no_start) {
+        Ok(()) if no_start => println!("· 감시 작업 '{TASK_NAME}' 등록 (꺼 둠: --no-start)"),
+        Ok(()) => println!("· 감시 작업 '{TASK_NAME}' ({ENSURE_EVERY_MIN}분마다: 멈춰 있으면 시작, 응답이 없으면 재시작)"),
+        Err(e) => println!("  감시 작업 등록 실패 (서비스 자체 재시작은 그대로 동작): {e:#}"),
+    }
 
     if no_start {
         println!("완료 (--no-start: 시작 안 함)");
@@ -455,6 +474,10 @@ pub fn install(args: &[String]) -> anyhow::Result<()> {
 pub fn uninstall(_args: &[String]) -> anyhow::Result<()> {
     let dir = install_dir();
     println!("TailDesk 제거");
+    let _maint = Maintenance::begin();
+    if task_remove() {
+        println!("· 감시 작업 '{TASK_NAME}' 삭제");
+    }
     let scm = scm()?;
     if let Some(svc) = open_service(&scm)? {
         stop_service(&svc)?;
@@ -538,3 +561,196 @@ pub fn uninstall(_args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+
+// ───────────── 감시 (예약 작업 + ensure) ─────────────
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// 설치·제거 중 표시 (최대 10분). 살아 있는 동안 [`ensure`] 가 서비스를 건드리지 않는다.
+struct Maintenance;
+
+impl Maintenance {
+    fn begin() -> Self {
+        if let Ok(k) = reg_create(HKEY_LOCAL_MACHINE, OUR_KEY) {
+            let _ = reg_set_dword(&k, MAINT_VALUE, (unix_now() + 600) as u32);
+        }
+        Maintenance
+    }
+}
+
+impl Drop for Maintenance {
+    fn drop(&mut self) {
+        if let Some(k) = reg_open(HKEY_LOCAL_MACHINE, OUR_KEY, true) {
+            super::util::reg_delete_value(&k, MAINT_VALUE);
+        }
+    }
+}
+
+fn maintenance_active() -> bool {
+    reg_open(HKEY_LOCAL_MACHINE, OUR_KEY, false)
+        .and_then(|k| reg_get_dword(&k, MAINT_VALUE))
+        .is_some_and(|until| u64::from(until) > unix_now())
+}
+
+fn hang_count() -> u32 {
+    reg_open(HKEY_LOCAL_MACHINE, OUR_KEY, false).and_then(|k| reg_get_dword(&k, HANG_VALUE)).unwrap_or(0)
+}
+
+fn set_hang_count(n: u32) {
+    if let Ok(k) = reg_create(HKEY_LOCAL_MACHINE, OUR_KEY) {
+        let _ = reg_set_dword(&k, HANG_VALUE, n);
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// 작업 스케줄러 XML: SYSTEM, 2분마다 `ensure`, 배터리·유휴 조건 없음, 1분 제한, 겹치면 건너뜀.
+fn task_xml(agent: &Path, enabled: bool) -> String {
+    let cmd = xml_escape(&agent.display().to_string());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>TailDesk</Author>
+    <Description>TailDesk 에이전트 서비스가 멈춰 있으면 시작하고, 응답이 없으면 다시 시작합니다 ({ENSURE_EVERY_MIN}분마다).</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>PT{ENSURE_EVERY_MIN}M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>2020-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>{enabled}</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT1M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>"{cmd}"</Command>
+      <Arguments>ensure</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+/// 감시 예약 작업 등록(있으면 덮어씀). schtasks 는 UTF-16 XML 을 받는다.
+fn task_install(agent: &Path, enabled: bool) -> anyhow::Result<()> {
+    let path = std::env::temp_dir().join(format!("taildesk-watchdog-{}.xml", std::process::id()));
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in task_xml(agent, enabled).encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(&path, bytes).with_context(|| format!("{} 쓰기", path.display()))?;
+    let out = Command::new("schtasks.exe").args(["/Create", "/TN", TASK_NAME, "/XML"]).arg(&path).arg("/F").output();
+    let _ = std::fs::remove_file(&path);
+    let out = out.context("schtasks 실행")?;
+    if !out.status.success() {
+        bail!("schtasks /Create 실패 (코드 {:?})", out.status.code());
+    }
+    Ok(())
+}
+
+/// 감시 예약 작업 삭제. 지웠으면 true.
+fn task_remove() -> bool {
+    Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", TASK_NAME, "/F"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// 서비스 코어가 루프백 HTTP 에 답하는지 (코어 없는 시험 빌드는 늘 true)
+fn agent_alive() -> bool {
+    #[cfg(feature = "core")]
+    {
+        taildesk_agent_core::watchdog::alive(taildesk_proto::DEFAULT_PORT, Duration::from_secs(10))
+    }
+    #[cfg(not(feature = "core"))]
+    {
+        true
+    }
+}
+
+/// `ensure` — 예약 작업 `TailDesk Watchdog` 이 SYSTEM 으로 2분마다 실행 (창 없음, 세션 0).
+/// - 서비스가 멈춰 있으면 시작한다 ('사용 안 함'으로 바꿔 둔 경우는 그대로 둔다).
+/// - 돌고 있는데 `/api/info` 가 [`HANG_CHECKS`] 번 연속(약 6분) 응답이 없으면 서비스 프로세스를 끝낸다
+///   → SCM 실패 동작이 다시 띄운다. (프로세스 안 자기 감시까지 통째로 멈춘 경우 대비)
+/// - 설치·제거 중이거나 서비스가 없으면 아무것도 안 한다. 평소에는 로그도 남기지 않는다.
+pub fn ensure(_args: &[String]) -> anyhow::Result<()> {
+    if maintenance_active() {
+        return Ok(());
+    }
+    let scm = scm()?;
+    let Some(svc) = open_service(&scm)? else { return Ok(()) };
+    let Some(st) = query(&svc) else { return Ok(()) };
+    if st.dwCurrentState == SERVICE_STOPPED {
+        set_hang_count(0);
+        return match unsafe { StartServiceW(svc.0, None) } {
+            Ok(()) => {
+                tracing::warn!("감시: 서비스가 멈춰 있어 다시 시작 (마지막 종료 코드 {}/{})", st.dwWin32ExitCode, st.dwServiceSpecificExitCode);
+                Ok(())
+            }
+            Err(e) if e.code() == ERROR_SERVICE_DISABLED.to_hresult() || e.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => Ok(()),
+            Err(e) => Err(e).context("StartServiceW"),
+        };
+    }
+    if st.dwCurrentState != SERVICE_RUNNING {
+        return Ok(()); // 시작·정지 진행 중
+    }
+    if agent_alive() {
+        if hang_count() != 0 {
+            tracing::info!("감시: 서비스 응답 회복");
+            set_hang_count(0);
+        }
+        return Ok(());
+    }
+    let n = hang_count() + 1;
+    if n < HANG_CHECKS {
+        tracing::warn!("감시: 서비스 응답 없음 ({n}/{HANG_CHECKS})");
+        set_hang_count(n);
+        return Ok(());
+    }
+    set_hang_count(0);
+    tracing::error!(
+        "감시: 서비스가 약 {}분 응답이 없어 프로세스(pid {})를 끝냄 → SCM 이 다시 시작",
+        ENSURE_EVERY_MIN * HANG_CHECKS,
+        st.dwProcessId
+    );
+    if st.dwProcessId != 0 {
+        kill_pid(st.dwProcessId);
+    }
+    Ok(())
+}

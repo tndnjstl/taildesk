@@ -3,6 +3,8 @@
 //! SCM 디스패처 → ServiceMain → tokio 런타임에서 `agent_core::run` + 헬퍼 감독.
 //! STOP/SHUTDOWN → 코어 shutdown → 헬퍼 정리 → STOPPED.
 //! 코어가 오류로 끝나면 0 이 아닌 종료 코드로 STOPPED → SCM 실패 동작(재시작)이 걸린다.
+//! 응답이 1분 넘게 멈추면 자기 감시(`agent_core::watchdog`)가 프로세스를 끝내 역시 SCM 이 다시 띄운다.
+//! 서비스가 어떤 이유로든 멈춰 있으면 예약 작업 `TailDesk Watchdog`(`ensure`)이 2분 안에 다시 시작한다.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -152,10 +154,12 @@ fn service_body() -> anyhow::Result<()> {
             let _ = stop2.wait_for(|v| *v).await;
         };
         #[cfg(feature = "core")]
-        let core = {
+        let (core, watchdog) = {
             let cfg = taildesk_agent_core::AgentConfig { os: "windows".into(), os_version, server: taildesk_agent_core::settings::server(), ..Default::default() };
             let link = taildesk_agent_core::DesktopLink { commands: cmd_tx, events: ev_rx };
-            tokio::spawn(taildesk_agent_core::run(cfg, link, shutdown))
+            // 프로세스는 살아 있는데 응답이 멈추면 끝낸다 → SCM 실패 동작(재시작)이 다시 띄움
+            let watchdog = taildesk_agent_core::watchdog::start(cfg.port);
+            (tokio::spawn(taildesk_agent_core::run(cfg, link, shutdown)), watchdog)
         };
         #[cfg(not(feature = "core"))]
         let core = {
@@ -172,6 +176,8 @@ fn service_body() -> anyhow::Result<()> {
             })
         };
         let res = core.await;
+        #[cfg(feature = "core")]
+        drop(watchdog);
         if let Some(s) = STOP.get() {
             let _ = s.send(true);
         }

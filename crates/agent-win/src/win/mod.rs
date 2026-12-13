@@ -25,7 +25,7 @@ taildesk-agent — TailDesk 윈도우 에이전트
   taildesk-agent pipe-test [--out 파일] [--png 파일] [--stream 초] [--banner 초]
                                         개발용(SYSTEM 전용): 서비스 감독 + 헬퍼 경로 시험 (코어 없이)
   taildesk-agent version
-  (service, helper --pipe <이름>, user-trash, user-lock 은 내부용)";
+  (service, helper --pipe <이름>, ensure(감시 예약 작업), user-trash, user-lock 은 내부용)";
 
 pub fn main(args: Vec<String>) -> i32 {
     let cmd = args.first().map(String::as_str).unwrap_or("");
@@ -44,6 +44,10 @@ pub fn main(args: Vec<String>) -> i32 {
                 Some(p) => helper::helper_main(&p),
                 None => Err(anyhow::anyhow!("--pipe 필요")),
             }
+        }
+        "ensure" => {
+            logging::init_file("watchdog.log");
+            install::ensure(rest)
         }
         "install" => install::install(rest),
         "uninstall" => install::uninstall(rest),
