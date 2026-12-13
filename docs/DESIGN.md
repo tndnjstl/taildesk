@@ -10,7 +10,7 @@
 - **다중 접속**: 폰과 맥북이 동시에 같은 PC 를 보고 조작한다 (모두 조작 가능, 원하면 보기 전용).
 - **누가 붙어 있는지 보이고, 끊을 수 있다**: 원격 PC 화면 배너, 클라이언트 대시보드, CLI 모두에서.
 - **AI 가 ssh·CLI 로 화면을 보고 조작**: `taildesk shot`, `taildesk click 100 200` …
-- 클라이언트: 맥 · 윈도우 · 안드로이드 (모두 같은 웹 클라이언트를 감싼 얇은 앱). 에이전트: 윈도우 · 맥.
+- 클라이언트: 맥 · 윈도우 · 안드로이드 (모두 같은 웹 클라이언트를 감싼 얇은 앱). 에이전트: 윈도우 · 맥 · 안드로이드(폰).
 
 ## 전체 구조
 
@@ -21,7 +21,8 @@
    ├ 윈도우 앱(Edge --app)   H.264 영상 + 데이터채널  ├ WebRTC 세션·팬아웃
    └ 안드로이드 앱(WebView)   (input/control/file)   └ DesktopLink ⇄ 플랫폼
  taildesk CLI ─ HTTP ─────────────────────────▶       ├ agent-win: 서비스 ⇄ (파이프) ⇄ 세션 헬퍼
-                                                     └ agent-mac: 같은 프로세스 (ScreenCaptureKit)
+                                                     ├ agent-mac: 같은 프로세스 (ScreenCaptureKit)
+                                                     └ agent-android: JNI ⇄ Kotlin (MediaCodec·접근성)
 ```
 
 - 중앙 서버 없음. 기기 찾기 = `tailscale status --json`, 상대 확인 = `tailscale whois --json <ip>`.
@@ -37,10 +38,11 @@
 | `crates/cli` | `taildesk` CLI | core |
 | `crates/agent-win` | 윈도우 서비스 + 세션 헬퍼 + 설치 | windows |
 | `crates/agent-mac` | 맥 에이전트 + .app 패키징 | mac |
+| `crates/agent-android` | 안드로이드 에이전트 (JNI 공유 라이브러리, 앱에 포함) | android |
 | `client/` | 웹 클라이언트 (TypeScript + Vite) | client |
 | `apps/client-mac` | 맥 클라이언트 앱 (Swift, WKWebView) | shells |
 | `apps/client-win` | 윈도우 클라이언트 (Rust, 127.0.0.1 서빙 + Edge 앱 창) | shells |
-| `apps/client-android` | 안드로이드 클라이언트 (Kotlin, WebView) | shells |
+| `apps/client-android` | 안드로이드 클라이언트 (Kotlin, WebView) + 에이전트 쪽 Kotlin(`agent/`) | shells · android |
 | `scripts/` | 빌드·배포 스크립트 | 각 담당 |
 
 ## 에이전트 공통 (agent-core)
@@ -90,6 +92,45 @@
 - 캡처 ScreenCaptureKit, 입력 CGEvent, 클립보드 NSPasteboard, 배너 NSPanel(공유에서 제외).
 - 로그인 화면 지원은 범위 밖(사용자 세션 에이전트).
 
+## 안드로이드 에이전트 (agent-android, "이 폰 원격 허용")
+
+폰을 원격으로 보고 조작한다. 클라이언트 앱(`com.tndnjstl.taildesk.client`)에 같이 들어 있고, 앱의 '이 폰 원격' 화면에서 켠다.
+
+```
+ AgentService (포그라운드 서비스, Kotlin)            libtaildesk_agent.so (Rust, agent-core 그대로)
+   ScreenCapture: MediaProjection → VirtualDisplay      ┌─ Agent: 코어 실행·재시작(3초→120초), 상태
+     → MediaCodec(하드웨어 H.264, Surface 입력) ─push_frame▶ FrameAssembler: SPS/PPS 를 IDR 앞에, 키 대기
+   InputService (접근성): 제스처·전역 동작·글자  ◀─poll(JSON op)─ OpQueue ◀ InputMapper ◀ DesktopCommand
+   클립보드·화면 상태·세션 알림              ─event(JSON)─▶  DesktopEvent (displays·state·clipboard·kick)
+```
+
+- Rust 는 JVM 을 부르지 않는다. Kotlin 스레드("td-cmd")가 `nativePoll` 로 명령(op)을 가져가고, 프레임·이벤트는 Kotlin 이 밀어 넣는다
+  (`NativeAgent.kt` ⇄ `jni_glue.rs`, 함수 11개). 모든 JNI 함수는 패닉을 잡는다.
+- 영상: `MediaCodec` 하드웨어 H.264(Constrained Baseline), Surface 입력, `KEY_REPEAT_PREVIOUS_FRAME_AFTER` 로 화면이 그대로여도 프레임이 나온다.
+  키프레임 요청 = `PARAMETER_KEY_REQUEST_SYNC_FRAME`, 비트레이트 = `PARAMETER_KEY_VIDEO_BITRATE`(즉시), fps·배율이 바뀌면 인코더를 다시 만든다.
+  긴 변 최대 2400, 8의 배수, 인코더가 받는 크기로 줄인다. 회전·해상도 변경은 `DisplayListener` → VirtualDisplay `resize`.
+- 화면 공유 동의(MediaProjection)는 한 번 쓰면 끝이고 재부팅하면 사라진다(안드로이드 정책). 동의가 없을 때는 **저속 모드**:
+  접근성 `takeScreenshot`(API 30+) 을 약 0.4초마다 찍어 같은 인코더에 그린다. 저속 모드에서도 원격에서 보고 눌러 동의 창의 [시작]을 누를 수 있다.
+- 입력(접근성 서비스 `InputService`):
+  - 마우스 왼쪽 = 터치. 누른 채 움직이면 `continueStroke` 로 실시간 끌기(거절되면 뗄 때 한 번에), 짧게 = 탭, 오래 = 길게 누르기.
+  - 휠 → 쓸기(한 칸 = 높이의 8%), 오른쪽 버튼·Esc·BrowserBack → 뒤로, 가운데 버튼·Home·Meta 단독 → 홈, 4번 버튼·Alt+Tab → 최근 앱,
+    Meta+N 알림, Meta+A 빠른 설정, Meta+L 잠금, PrintScreen 스크린샷, Ctrl+Alt+Del → 전원 메뉴.
+  - 글자: 포커스된 입력 칸에 `ACTION_SET_TEXT`(커서 위치에 끼워 넣기, 비밀번호 칸은 붙여넣기), Enter(한 줄 칸이면 IME 동작),
+    Backspace·Delete·화살표·Ctrl+A/C/X/V. 한글 조합은 클라이언트의 글자(text) 이벤트로 받는다.
+  - 소리 크기·미디어 키는 `AudioManager`.
+- 클립보드: 원격 → 폰은 바로 쓴다. 폰 → 원격은 안드로이드 10+ 가 백그라운드 읽기를 막으므로, 우리 앱이 앞에 있을 때 + 원격이 요청할 때 +
+  복사 버튼(접근성 클릭 이벤트)을 눌렀을 때 투명 액티비티를 잠깐 띄워 읽는다.
+- 접속 알림(배너 대신): "이 폰을 원격으로 보는 중 — 기기(사용자) [끊기]" (여럿이면 [모두 끊기]). 접속자 이름은 역방향 DNS(MagicDNS)로 푼다
+  (폰에는 `tailscale whois` 가 없어 세션 목록 자체는 IP 로 나온다).
+- 상태(`DesktopState`): 잠금 = `KeyguardManager.isKeyguardLocked`, 화면 꺼짐 = `screensaver`. 원격 입력이 오면 화면을 켠다
+  (잠금 해제는 하지 않는다 — PIN 은 원격에서 사용자가 직접). 접속 중에는 부분 wake lock + 저지연 와이파이.
+- 서비스는 `specialUse` 포그라운드로 먼저 뜨고(부팅 직후에도 허용), 화면 공유 동의를 받으면 `mediaProjection` 유형을 더한다(안드로이드 14 규칙).
+- 부팅 후 자동 시작(선택, 기본 꺼짐) · 앱 업데이트 뒤 다시 시작. 잠금 부팅(LOCKED_BOOT) 상태에서는 시작하지 않는다.
+- 빌드: `crates/agent-android/build-android.sh` (NDK `aarch64-linux-android26-clang`, C++ 런타임 정적 링크, 16KB 정렬) 를 앱 Gradle 의
+  `preBuild` 가 부른다. `TAILDESK_SKIP_RUST=1` 이면 이미 만든 .so 를 쓴다. arm64-v8a 만.
+- 시험: `cargo test -p taildesk-agent-android` — 단위 시험(입력 변환·프레임 조립·큐) + `tests/fake_phone.rs`
+  (가짜 폰이 MediaCodec 처럼 프레임을 넣고 op 를 받는 종단 시험: WebRTC 영상·입력·스크린샷·클립보드·끊기·포트 충돌).
+
 ## 클라이언트
 
 - **웹 클라이언트 하나**를 모든 곳에서 쓴다. 에이전트가 `/` 로 내장 제공하고, 앱들은 같은 빌드를 감싼다.
@@ -97,7 +138,8 @@
 - 뷰어: 영상, 마우스·키보드·휠, 커서 표시, 화면 선택, 보기 전용, 클립보드 주고받기, 파일 올리기,
   Ctrl+Alt+Del, 전체 화면, 키 매핑(맥 Cmd→Ctrl 옵션, 오른쪽 Cmd/CapsLock → 한/영), 품질, 세션 패널.
 - 모바일: 트랙패드 모드(상대 이동)·직접 터치 모드, 두 손가락 스크롤·우클릭, 소프트 키보드, 특수키 줄.
-- 네이티브 다리(`window.taildeskNative`, 선택): 피어 목록, 클립보드 — `docs/PROTOCOL.md` 참고.
+- 네이티브 다리(`window.taildeskNative`, 선택): 피어 목록, 클립보드, (안드로이드) 이 폰 원격 상태 — `docs/PROTOCOL.md` 참고.
+- 안드로이드 앱 대시보드 오른쪽 아래의 '이 폰 원격 · 꺼짐/켜짐/n명' 칩 → 네이티브 설정 화면(`AgentActivity`).
 
 ## AI / CLI
 

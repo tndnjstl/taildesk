@@ -154,6 +154,13 @@ interface TaildeskNative {
   clipboardWrite(text: string): Promise<void>;
   /** 기본 호스트 목록 (안드로이드 등 tailscale CLI 가 없는 곳) */
   seedHosts?(): Promise<string[]>;
+  /** (안드로이드 앱만) 이 폰을 원격으로 열어 주는 에이전트 */
+  agent?: {
+    /** { enabled, available, running, listening, port, error, sessions: SessionInfo[], streaming, frames, … } */
+    status(): Promise<Record<string, unknown>>;
+    /** 네이티브 설정 화면 열기 */
+    open(): Promise<void>;
+  };
 }
 ```
 

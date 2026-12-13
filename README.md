@@ -13,6 +13,7 @@ AI 는 `taildesk` CLI 로 화면을 보고 조작한다. 접속 비밀번호는 
 |---|---|---|
 | 윈도우 에이전트 (서비스 + 세션 헬퍼) | `crates/agent-win` | `C:\Program Files\TailDesk\taildesk-agent.exe`, 서비스 `TailDesk` (자동 시작) |
 | 맥 에이전트 | `crates/agent-mac` | `~/Applications/TailDesk Agent.app` + LaunchAgent `com.tndnjstl.taildesk.agent` |
+| 안드로이드 에이전트 ("이 폰 원격 허용") | `crates/agent-android` + `apps/client-android/.../agent/` | TailDesk 앱에 포함 (`lib/arm64-v8a/libtaildesk_agent.so`) |
 | 에이전트 공통 (서버·WebRTC·AI API) | `crates/agent-core` | (에이전트에 포함) |
 | CLI | `crates/cli` | 윈도우 `C:\Program Files\TailDesk\taildesk.exe`(PATH), 맥 `~/.local/bin/taildesk` |
 | 웹 클라이언트 | `client/` | 각 에이전트가 `http://<호스트>:47800/` 로 제공 + 앱에 번들 |
@@ -61,12 +62,44 @@ apps/client-mac/build.sh && scripts/install-mac-client.sh
 apps/client-android/build.sh     # → dist/TailDesk.apk (서명 키는 ~/.android/taildesk-release.*, 저장소 밖)
 scripts/install-android-client.sh   # adb 로 연결된 폰이 있으면 설치
 
-cargo test --workspace           # 단위·종단 시험 (가짜 데스크톱 testagent ↔ testclient)
+crates/agent-android/build-android.sh   # 안드로이드 에이전트 .so 만 (앱 빌드가 자동으로 부름, NDK 필요)
+
+cargo test --workspace           # 단위·종단 시험 (가짜 데스크톱 testagent ↔ testclient, 가짜 폰)
 cargo test -p taildesk-agent-core --test chrome -- --ignored   # 실제 헤드리스 크롬 WebRTC 시험
 ```
 
 윈도우 교차 빌드 도구: `~/.local/toolchains/llvm-mingw` (`.cargo/config.toml` 참고, C++ 런타임 정적 링크 → DLL 의존 없음).
 `third_party/webrtc-dtls` 는 webrtc-dtls 0.11 에 "모르는 키 교환 그룹(크롬 158 의 X25519MLKEM768 등)은 건너뛰기" 패치를 한 것.
+
+## 안드로이드 폰을 원격으로 (이 폰 원격 허용)
+
+폰의 TailDesk 앱 대시보드 오른쪽 아래 **'이 폰 원격'** 칩 → 설정 화면에서:
+
+1. **원격 허용** 을 켠다 → 화면 공유 창에서 **'전체 화면'** 고르고 **[시작]** (One UI 는 '한 개의 앱'이 기본값이니 바꿀 것).
+2. **원격 조작 (접근성 서비스)**: [접근성 설정 열기] → 설치된 앱 → **TailDesk 원격 조작** 켜기.
+   회색으로 막혀 있으면(APK 직접 설치 시 안드로이드 13+ 의 '제한된 설정') [앱 정보] → 오른쪽 위 ⋮ → **제한된 설정 허용** 후 다시.
+3. **알림** 허용 (누가 보고 있는지 알림에 나오고 거기서 끊는다), **배터리 최적화 제외** (권장).
+4. 다른 기기에서 `http://<폰 테일넷 이름 또는 IP>:47800/` 또는 대시보드에서 폰을 고른다. CLI 도 된다: `taildesk --host <폰> shot`.
+
+adb 로 한꺼번에 (개발용, 폰을 직접 만질 수 없을 때):
+
+```bash
+P=com.tndnjstl.taildesk.client
+adb shell pm grant $P android.permission.POST_NOTIFICATIONS
+adb shell dumpsys deviceidle whitelist +$P
+OLD=$(adb shell settings get secure enabled_accessibility_services)   # 기존 값 유지! (null 이면 비어 있음)
+adb shell settings put secure enabled_accessibility_services "${OLD:+$OLD:}$P/com.tndnjstl.taildesk.agent.InputService"
+adb shell settings put secure accessibility_enabled 1
+adb shell am start -n $P/com.tndnjstl.taildesk.agent.AgentActivity   # 원격 허용 켜기 + 화면 공유 [시작]
+```
+
+한계:
+- 화면 공유 동의는 **재부팅하면 다시 받아야 한다**(안드로이드 정책). 그동안은 접근성 스크린샷으로 **저속 화면**(초당 약 2장)이 나오고, 원격에서 그 화면으로
+  '화면 공유 허용' 알림 버튼 → [시작]을 눌러 빠른 화면으로 바꿀 수 있다. 부팅 후 자동 시작은 설정에서 따로 켠다(기본 꺼짐).
+- 잠금 화면의 PIN·비밀번호 칸, 은행 앱 등 `FLAG_SECURE` 화면은 안드로이드가 검게 가린다. 잠금 해제는 원격으로 하지 않는다.
+- 접속자 목록은 IP 로 나온다(폰에 `tailscale whois` 없음). 폰 알림에서는 MagicDNS 이름으로 보인다.
+- 폰 → 원격 클립보드는 안드로이드 10+ 제한 때문에 원격이 요청할 때·복사 버튼을 눌렀을 때 잠깐 투명 창을 띄워 읽는다.
+- 소리 전송 없음. arm64 폰만.
 
 ## 맥 에이전트 권한
 
