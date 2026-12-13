@@ -6,6 +6,8 @@
 //!   300ms 마다 입력 데스크톱·상태만 가볍게 확인한다.
 //! - 스크린샷은 송출과 무관: 필요할 때 복제를 만들어 한 장 받고, 5초 동안 재사용 후 내려놓는다.
 //! - 인코딩은 별도 스레드(최신 프레임만 처리, 밀리면 중간 프레임은 버림).
+//! - (media) 인코더는 하드웨어(Media Foundation MFT, GPU 색변환 NV12 를 그대로) 우선, 안 되거나 도중에 실패하면
+//!   openh264 로 바꾼다. 비트레이트·fps 변경(SetEncoding)은 키프레임 없이 적용, 해상도(scale)가 바뀔 때만 키프레임.
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -13,7 +15,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
-use taildesk_media::{encode_image, EncoderSettings, H264Encoder, ImageKind};
+use taildesk_media::convert::{bgra_to_i420, even, scale_bgra, scaled_dims};
+use taildesk_media::{encode_image, EncodedFrame, EncoderSettings, H264Encoder, ImageKind, MediaError, Picture, VideoEncoder};
 use taildesk_proto::{DesktopEvent, DesktopState, DisplayInfo, EncodingParams, ImageFormat, Screenshot};
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
@@ -35,7 +38,7 @@ use windows::Win32::Graphics::Gdi::{
 use super::cursor::CursorTracker;
 use super::gpu::GpuConv;
 use super::desk::{proto_name, DeskTracker};
-use super::{displays, EventTx, Shared};
+use super::{displays, EventTx, MediaState, Shared};
 use crate::win::util::{from_wide, mono_us, session_user};
 
 pub enum CapCmd {
@@ -52,8 +55,10 @@ pub enum CapCmd {
 pub enum FrameKind {
     /// 촘촘한 BGRA (stride = width*4)
     Bgra,
-    /// I420 (Y, U, V 촘촘하게) — GPU 변환 결과, 이미 인코딩 크기
+    /// I420 (Y, U, V 촘촘하게) — 이미 인코딩 크기 (selftest 비교용)
     I420,
+    /// (media) NV12 (Y 다음 CbCr 교차, 촘촘하게) — GPU 변환 결과, 이미 인코딩 크기. 하드웨어 인코더에 그대로.
+    Nv12,
 }
 
 pub struct Frame {
@@ -201,7 +206,7 @@ impl Dupl {
         }
     }
 
-    /// 송출용: 새 화면이면 GPU 에서 `scale` 로 줄여 I420 으로 (GPU 를 못 쓰면 BGRA).
+    /// 송출용: 새 화면이면 GPU 에서 `scale` 로 줄여 NV12 로 (GPU 를 못 쓰면 BGRA).
     pub fn grab_stream(&mut self, timeout_ms: u32, scale: f64, reuse: Option<Vec<u8>>) -> Grab {
         if self.gpu_off {
             return self.grab(timeout_ms, reuse);
@@ -241,8 +246,8 @@ impl Dupl {
             let g = self.gpu.as_ref().unwrap();
             unsafe { self.ctx.CopyResource(&g.src, &tex) };
             self.gpu_src_valid = true;
-            match g.convert(&self.ctx, reuse.clone()) {
-                Ok(data) => Ok(Some(Frame { data, width: dw, height: dh, kind: FrameKind::I420 })),
+            match g.convert_nv12(&self.ctx, reuse.clone()) {
+                Ok(data) => Ok(Some(Frame { data, width: dw, height: dh, kind: FrameKind::Nv12 })),
                 Err(e) => {
                     tracing::warn!("GPU 색변환 실패 → CPU 변환: {e:#}");
                     self.gpu = None;
@@ -280,15 +285,21 @@ impl Dupl {
         let t = Instant::now();
         let mut buf = None;
         for _ in 0..n {
-            buf = Some(g.convert(&self.ctx, buf.take()).ok()?);
+            buf = Some(g.convert_nv12(&self.ctx, buf.take()).ok()?);
         }
         Some(t.elapsed().as_secs_f64() * 1e3 / n as f64)
     }
 
-    /// 시험용: 한 화면을 GPU(I420)·CPU(BGRA) 양쪽으로
+    /// 시험용: 한 화면을 GPU(NV12 → I420 으로 풀어서)·CPU(BGRA) 양쪽으로
     pub fn grab_both(&mut self, timeout_ms: u32, scale: f64) -> anyhow::Result<Option<(Frame, Frame)>> {
         match self.grab_stream(timeout_ms, scale, None) {
-            Grab::Frame(f) if f.kind == FrameKind::I420 => Ok(self.last_bgra().map(|b| (f, b))),
+            Grab::Frame(f) if f.kind == FrameKind::Nv12 => {
+                let (w, h) = (f.width, f.height);
+                let mut i420 = Vec::new();
+                let (y, uv) = f.data.split_at(w * h);
+                taildesk_media::convert::nv12_to_i420(y, w, uv, w, w, h, &mut i420)?;
+                Ok(self.last_bgra().map(|b| (Frame { data: i420, width: w, height: h, kind: FrameKind::I420 }, b)))
+            }
             Grab::Frame(_) => anyhow::bail!("GPU 경로 꺼짐"),
             Grab::NoChange => Ok(None),
             Grab::Lost(e) => anyhow::bail!(e),
@@ -373,10 +384,10 @@ pub struct EncHandle {
 }
 
 impl EncHandle {
-    pub fn spawn(events: EventTx) -> EncHandle {
+    pub fn spawn(events: EventTx, media: MediaState) -> EncHandle {
         let h = EncHandle { inner: Arc::new((Mutex::new(EncSlot::default()), Condvar::new())), stats: Arc::new(Mutex::new(EncStats::default())) };
         let h2 = h.clone();
-        std::thread::Builder::new().name("encoder".into()).spawn(move || encoder_loop(h2, events)).expect("encoder thread");
+        std::thread::Builder::new().name("encoder".into()).spawn(move || encoder_loop(h2, events, media)).expect("encoder thread");
         h
     }
     fn with(&self, f: impl FnOnce(&mut EncSlot)) {
@@ -412,9 +423,58 @@ fn settings(p: &EncodingParams) -> EncoderSettings {
     EncoderSettings { bitrate: p.bitrate, fps: p.fps.clamp(1, 60) }
 }
 
-fn encoder_loop(h: EncHandle, events: EventTx) {
+/// (media) 하드웨어(MF) 우선, 안 되면 openh264
+fn make_encoder(s: EncoderSettings, hw_ok: &mut bool) -> Box<dyn VideoEncoder> {
+    if *hw_ok {
+        match super::mf::MfEncoder::new(s) {
+            Ok(e) => return Box::new(e),
+            Err(e) => {
+                tracing::info!("하드웨어 인코더를 쓸 수 없음 → openh264: {e}");
+                *hw_ok = false;
+            }
+        }
+    }
+    Box::new(H264Encoder::new(s))
+}
+
+/// 프레임 → 인코더 입력 (BGRA 는 여기서 줄이고 I420 으로)
+fn encode_frame(e: &mut dyn VideoEncoder, f: &Frame, scale: f64, scratch: &mut Vec<u8>) -> Result<Vec<EncodedFrame>, MediaError> {
+    match f.kind {
+        FrameKind::Nv12 => e.encode(&Picture::nv12_packed(&f.data, f.width, f.height)),
+        FrameKind::I420 => e.encode(&Picture::I420 { data: &f.data, width: f.width, height: f.height }),
+        FrameKind::Bgra => {
+            let (w, h) = scaled_dims(f.width, f.height, scale);
+            scratch.resize(w * h * 3 / 2, 0);
+            if w == even(f.width) && h == even(f.height) {
+                bgra_to_i420(&f.data, w, h, f.width * 4, scratch)?;
+            } else {
+                let small = scale_bgra(&f.data, f.width, f.height, f.width * 4, w, h)?;
+                bgra_to_i420(&small, w, h, w * 4, scratch)?;
+            }
+            e.encode(&Picture::I420 { data: scratch, width: w, height: h })
+        }
+    }
+}
+
+fn encoder_loop(h: EncHandle, events: EventTx, media: MediaState) {
+    super::mf::com_init();
     let (m, cv) = &*h.inner;
-    let mut enc: Option<H264Encoder> = None;
+    // (media) 처음 알릴 인코더: 하드웨어 MFT 가 있으면 그 이름 (실제로는 첫 프레임에 정해짐)
+    let mut hw_ok = !super::mf::forced_software();
+    match hw_ok.then(super::mf::probe).flatten() {
+        Some(name) => media.set_video(&name, true),
+        None => {
+            if hw_ok {
+                tracing::info!("하드웨어 H.264 인코더 없음 → openh264");
+            } else {
+                tracing::info!("TAILDESK_ENCODER=software → openh264");
+            }
+            hw_ok = false;
+            media.set_video("openh264", false);
+        }
+    }
+    let mut enc: Option<Box<dyn VideoEncoder>> = None;
+    let mut scratch: Vec<u8> = Vec::new();
     let mut params = EncodingParams::default();
     // 레이트 제어가 프레임을 건너뛰면(출력 없음) 같은 화면을 잠시 뒤 다시 인코딩 (정지 화면이 덜 그려진 채 남지 않게)
     let mut retry: Option<(Arc<Frame>, u32)> = None;
@@ -433,7 +493,8 @@ fn encoder_loop(h: EncHandle, events: EventTx) {
                 if let Some(p) = g.params.take() {
                     params = p;
                     if let Some(e) = enc.as_mut() {
-                        e.set_settings(settings(&params));
+                        // 키프레임 없이 비트레이트·fps 만 (자동 화질)
+                        e.set_rate(settings(&params));
                     }
                 }
                 if let Some(f) = g.frame.take() {
@@ -462,35 +523,48 @@ fn encoder_loop(h: EncHandle, events: EventTx) {
                 };
             }
         };
-        let e = enc.get_or_insert_with(|| H264Encoder::new(settings(&params)));
+        let e = enc.get_or_insert_with(|| make_encoder(settings(&params), &mut hw_ok));
         if kf {
             e.request_keyframe();
         }
         let t0 = Instant::now();
-        let r = match frame.kind {
-            FrameKind::Bgra => e.encode_bgra(&frame.data, frame.width, frame.height, frame.width * 4, params.scale),
-            FrameKind::I420 => e.encode_i420_ref(&frame.data, frame.width, frame.height),
-        };
+        let mut r = encode_frame(e.as_mut(), &frame, params.scale, &mut scratch);
+        if let Err(err) = &r {
+            if e.hardware() {
+                tracing::warn!("하드웨어 인코더 실패 → openh264 로 바꿈: {err}");
+                hw_ok = false;
+                let mut sw: Box<dyn VideoEncoder> = Box::new(H264Encoder::new(settings(&params)));
+                sw.request_keyframe();
+                r = encode_frame(sw.as_mut(), &frame, params.scale, &mut scratch);
+                enc = Some(sw);
+            }
+        }
+        if let Some(e) = enc.as_ref() {
+            // 실제 MFT 이름은 첫 프레임에 정해진다 (바뀔 때만 보냄)
+            media.set_video(&e.name(), e.hardware());
+        }
         let us = t0.elapsed().as_micros() as u64;
         let mut st = h.stats.lock().map(|g| *g).unwrap_or_default();
         st.enc_us_total += us;
         st.enc_us_max = st.enc_us_max.max(us);
         match r {
-            Ok(Some(out)) => {
-                st.frames += 1;
-                st.bytes += out.data.len() as u64;
-                if out.keyframe {
-                    st.keyframes += 1;
+            Ok(outs) if !outs.is_empty() => {
+                for out in outs {
+                    st.frames += 1;
+                    st.bytes += out.data.len() as u64;
+                    if out.keyframe {
+                        st.keyframes += 1;
+                    }
+                    let _ = events.send(DesktopEvent::Frame {
+                        data: out.data,
+                        keyframe: out.keyframe,
+                        ts_us: mono_us(),
+                        width: out.width,
+                        height: out.height,
+                    });
                 }
-                let _ = events.send(DesktopEvent::Frame {
-                    data: out.data,
-                    keyframe: out.keyframe,
-                    ts_us: mono_us(),
-                    width: out.width,
-                    height: out.height,
-                });
             }
-            Ok(None) => {
+            Ok(_) => {
                 st.skipped += 1;
                 if tries < 10 {
                     retry = Some((frame, tries + 1));
@@ -505,6 +579,12 @@ fn encoder_loop(h: EncHandle, events: EventTx) {
 }
 
 // ---------------- 캡처 스레드 ----------------
+
+/// (개발용) `TAILDESK_DEV_MOTION=1`: 성능 측정용 합성 움직임
+fn dev_motion() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TAILDESK_DEV_MOTION").is_ok_and(|v| v == "1"))
+}
 
 const DESK_CHECK: Duration = Duration::from_millis(300);
 const DISPLAY_POLL: Duration = Duration::from_secs(2);
@@ -530,6 +610,9 @@ struct Capture {
     streaming: bool,
     params: EncodingParams,
     enc: EncHandle,
+    media: MediaState,
+    /// (개발용) 움직임 프레임 번호
+    motion_t: u64,
     cursor: CursorTracker,
     kf_pending: bool,
     next_due: Instant,
@@ -546,11 +629,11 @@ struct Capture {
     captured_prev: u64,
 }
 
-pub fn spawn(events: EventTx, shared: Arc<Shared>, rx: Receiver<CapCmd>) -> std::thread::JoinHandle<()> {
+pub fn spawn(events: EventTx, shared: Arc<Shared>, rx: Receiver<CapCmd>, media: MediaState) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("capture".into())
         .spawn(move || {
-            let enc = EncHandle::spawn(events.clone());
+            let enc = EncHandle::spawn(events.clone(), media.clone());
             let now = Instant::now();
             let mut c = Capture {
                 events,
@@ -566,6 +649,8 @@ pub fn spawn(events: EventTx, shared: Arc<Shared>, rx: Receiver<CapCmd>) -> std:
                 streaming: false,
                 params: EncodingParams::default(),
                 enc: enc.clone(),
+                media,
+                motion_t: 0,
                 cursor: CursorTracker::new(),
                 kf_pending: false,
                 next_due: now,
@@ -692,9 +777,12 @@ impl Capture {
             }
             CapCmd::SetEncoding(p) => {
                 let fps_changed = p.fps != self.params.fps;
+                // (media) 비트레이트·fps 는 자동 화질이 수시로 바꾼다 → 키프레임 없이. 해상도가 바뀔 때만 키프레임.
+                if p.scale != self.params.scale {
+                    self.kf_pending = true;
+                }
                 self.params = p;
                 self.enc.set_params(p);
-                self.kf_pending = true;
                 if fps_changed {
                     self.next_due = Instant::now();
                 }
@@ -890,13 +978,22 @@ impl Capture {
     fn stream_tick(&mut self) {
         let interval = Duration::from_micros(1_000_000 / self.params.fps.clamp(1, 60) as u64);
         // 새 복제의 첫 화면은 조금 기다려서 받는다
+        let motion = dev_motion();
         let fresh = self.dup.as_ref().is_none_or(|d| d.fresh);
-        let timeout = if fresh { 100 } else { 16 };
+        // (개발용 움직임: 화면 변화를 기다리지 않고 박자대로 합성 프레임을 내도록 짧게)
+        let timeout = if motion {
+            1
+        } else if fresh {
+            100
+        } else {
+            16
+        };
         match self.grab(timeout, true) {
             Some(f) => {
                 self.captured += 1;
                 let a = self.set_last(f);
                 let kf = std::mem::take(&mut self.kf_pending);
+                let a = if motion { Arc::new(self.motion_frame(&a)) } else { a };
                 self.enc.push(a, kf);
                 // 박자 유지: 예정 시각 기준으로 다음 시각을 잡는다 (끝난 시각 기준이면 대기·변환 시간만큼 fps 가 깎임).
                 // 한 간격 넘게 늦었으면(화면 변화가 뜸했던 경우) 지금부터 다시 센다 — 몰아서 찍지 않음.
@@ -936,8 +1033,49 @@ impl Capture {
                     // GDI 경로: 다음 프레임 시각까지 쉼
                     self.next_due = Instant::now() + interval;
                 }
+                // (개발용) 화면이 그대로여도 움직이는 사각형을 그려 fps 만큼 인코딩 — 성능 측정용
+                if motion && Instant::now() >= self.next_due {
+                    if let Some(l) = self.last.clone() {
+                        self.captured += 1;
+                        let kf = std::mem::take(&mut self.kf_pending);
+                        let fr = Arc::new(self.motion_frame(&l));
+                        self.enc.push(fr, kf);
+                        let now = Instant::now();
+                        self.next_due = if now.saturating_duration_since(self.next_due) < interval { self.next_due + interval } else { now + interval };
+                    }
+                }
             }
         }
+    }
+
+    /// (개발용, `TAILDESK_DEV_MOTION=1`) 마지막 화면 위에 움직이는 잡음 사각형 — 사람이 쓰는 PC 를 건드리지 않고
+    /// 연속 움직임에서 인코더 CPU·fps·비트레이트 제어를 재기 위한 것 (잡음이라 목표 비트레이트까지 쓴다).
+    /// 캡처한 화면 자체는 바꾸지 않는다.
+    fn motion_frame(&mut self, base: &Frame) -> Frame {
+        self.motion_t += 1;
+        let (w, h) = (base.width, base.height);
+        let mut data = base.data.clone();
+        let (rw, rh) = ((w / 6).max(2), (h / 4).max(2));
+        let x0 = (self.motion_t as usize * (w / 90).max(1)) % w.saturating_sub(rw).max(1);
+        let y0 = h / 3;
+        let mut r = self.motion_t.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut noise = || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            16 + (r % 220) as u8
+        };
+        for y in y0..(y0 + rh).min(h) {
+            for x in x0..(x0 + rw).min(w) {
+                let v = noise();
+                match base.kind {
+                    FrameKind::Bgra => data[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[v, v, v, 255]),
+                    // Y 평면만 (NV12·I420 모두 Y 가 앞)
+                    FrameKind::Nv12 | FrameKind::I420 => data[y * w + x] = v,
+                }
+            }
+        }
+        Frame { data, width: w, height: h, kind: base.kind }
     }
 
     fn log_stats(&mut self) {
@@ -950,7 +1088,7 @@ impl Capture {
         let n = st.frames - p.frames + st.skipped - p.skipped;
         let avg = if n > 0 { (st.enc_us_total - p.enc_us_total) as f64 / n as f64 / 1000.0 } else { 0.0 };
         tracing::info!(
-            "송출 {:.0}s: 캡처 {} ({:.1}fps), 인코딩 출력 {} (키 {}), 건너뜀 {}, 인코딩 평균 {:.1}ms 최대 {:.1}ms, {:.0} kbps, 방식 {}",
+            "송출 {:.0}s: 캡처 {} ({:.1}fps), 인코딩 출력 {} (키 {}), 건너뜀 {}, 인코딩 평균 {:.1}ms 최대 {:.1}ms, {:.0} kbps (목표 {} kbps·{}fps), 방식 {}, 인코더 {}",
             secs,
             self.captured - self.captured_prev,
             (self.captured - self.captured_prev) as f64 / secs,
@@ -960,7 +1098,10 @@ impl Capture {
             avg,
             st.enc_us_max as f64 / 1000.0,
             (st.bytes - p.bytes) as f64 * 8.0 / 1000.0 / secs,
+            self.params.bitrate / 1000,
+            self.params.fps,
             if self.dup.is_some() { "DXGI" } else { "GDI" },
+            self.media.video_name(),
         );
         if let Ok(mut g) = self.enc.stats.lock() {
             g.enc_us_max = 0;

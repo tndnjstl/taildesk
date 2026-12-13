@@ -135,6 +135,16 @@ pub fn init_console() {
         .try_init();
 }
 
+/// (media) `run --log 파일`: 콘솔(stderr)과 파일 양쪽 — console-run 으로 띄우면 stderr 가 안 보여서
+pub fn init_console_file(path: &std::path::Path) {
+    let w = FileWriter(Arc::new(Mutex::new(Rotating::open(path.to_path_buf()))));
+    let _ = tracing_subscriber::registry()
+        .with(filter())
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(w))
+        .try_init();
+}
+
 fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
