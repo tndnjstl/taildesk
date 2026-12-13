@@ -325,10 +325,15 @@ fn banner_test(args: &Args) -> Result<(), String> {
         }
         Err(e) => println!("스크린샷 생략: {e}"),
     }
+    if args.flag("--chat") {
+        chat_check(&sh)?;
+    }
     let t0 = Instant::now();
     while t0.elapsed().as_secs_f64() < secs {
-        if let Ok(DesktopEvent::KickRequest { id }) = rx.try_recv() {
-            println!("KickRequest {{ id: {id} }}");
+        match rx.try_recv() {
+            Ok(DesktopEvent::KickRequest { id }) => println!("KickRequest {{ id: {id} }}"),
+            Ok(DesktopEvent::ChatReply { text }) => println!("ChatReply {{ text: {text:?} }}"),
+            _ => {}
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -339,6 +344,50 @@ fn banner_test(args: &Args) -> Result<(), String> {
     });
     let _ = done.recv_timeout(Duration::from_secs(2));
     println!("배너 숨김");
+    Ok(())
+}
+
+/// 맨 앞 앱 (번들 id)
+fn frontmost_app() -> String {
+    objc2::rc::autoreleasepool(|_| {
+        objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .and_then(|a| a.bundleIdentifier())
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    })
+}
+
+/// banner-test --chat: 채팅 메시지 2개를 배너에 보내고, 표시만 되고 포커스·활성화는 그대로인지 확인
+fn chat_check(sh: &Shared) -> Result<(), String> {
+    let before = frontmost_app();
+    for (i, (from, text)) in [("galaxy-s24(tndnjstl@github)", "안녕하세요, 지금 화면 좀 볼게요"), ("macbook-pro(tndnjstl@github)", "두 번째 메시지\n줄바꿈은 한 줄로")].into_iter().enumerate() {
+        crate::banner::chat(taildesk_proto::ChatMessage { id: i as u64 + 1, from: from.into(), from_id: format!("s-test{}", i + 1), text: text.into(), ts: taildesk_proto::now_ms() });
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    let (tx, st) = std::sync::mpsc::channel();
+    crate::banner::probe(move |visible, key, open, lines| {
+        let _ = tx.send((visible, key, open, lines));
+    });
+    let (visible, key, open, lines) = st.recv_timeout(Duration::from_secs(2)).map_err(|_| "배너 상태를 못 읽음".to_string())?;
+    let after = frontmost_app();
+    let active = objc2::rc::autoreleasepool(|_| objc2_app_kit::NSRunningApplication::currentApplication().isActive());
+    println!("채팅 표시: 보임 {visible} / 대화 펼침 {open} / 줄 {lines} / 패널 key {key} / 우리 앱 활성 {active} / 맨 앞 앱 {before} → {after}");
+    if crate::shared::debug_show_banner() {
+        if let Ok((bgra, w, h, stride, _)) = capture::capture_bgra(sh, Some(0), 1.0) {
+            if let Ok((img, ..)) = taildesk_media::encode_image(&bgra, w, h, stride, w, h, taildesk_media::ImageKind::Png) {
+                let _ = std::fs::write("/tmp/taildesk-banner-chat.png", img);
+                println!("채팅 배너 스크린샷: /tmp/taildesk-banner-chat.png ({w}x{h})");
+            }
+        }
+    }
+    if !(visible && open && lines == 2) {
+        return Err("채팅이 배너에 표시되지 않음".into());
+    }
+    if key || active || before != after {
+        return Err("채팅 표시가 포커스·활성화를 바꿈".into());
+    }
+    println!("답장 칸을 직접 눌러 입력하고 Enter 를 누르면 ChatReply 가 출력됩니다.");
     Ok(())
 }
 
