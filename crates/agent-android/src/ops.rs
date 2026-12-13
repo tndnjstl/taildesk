@@ -97,6 +97,8 @@ pub enum Op {
     Key { k: EditKey, shift: bool },
     Volume { d: i32 },
     Media { k: MediaKey },
+    /// 시청자가 보낸 채팅 → 폰 알림 (답장은 KotlinEvent::ChatReply)
+    Chat { from: String, text: String },
     Closed,
 }
 

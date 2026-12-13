@@ -252,14 +252,15 @@ class ScreenCapture(
         return out
     }
 
-    private fun format(w: Int, h: Int, caps: MediaCodecInfo.CodecCapabilities?, full: Boolean): MediaFormat =
+    /** tier 2 = 전체, 1 = KEY_PREPEND_HEADER_TO_SYNC_FRAMES 빼고 (일부 소프트웨어 인코더가 거부. SPS/PPS 는 Rust 가 붙인다), 0 = 최소 */
+    private fun format(w: Int, h: Int, caps: MediaCodecInfo.CodecCapabilities?, tier: Int): MediaFormat =
         MediaFormat.createVideoFormat(MIME, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_AFTER_US)
-            if (!full) return@apply
+            if (tier == 0) return@apply
             val pls = caps?.profileLevels.orEmpty()
             // 브라우저 공통: Constrained Baseline (없으면 Baseline). 레벨은 그 프로파일의 최고 → 어떤 크기든 허용
             val pick = pls.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline }.maxByOrNull { it.level }
@@ -275,7 +276,7 @@ class ScreenCapture(
             setInteger(MediaFormat.KEY_LATENCY, 1)
             if (Build.VERSION.SDK_INT >= 29) {
                 setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
-                setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                if (tier >= 2) setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
             }
         }
 
@@ -297,15 +298,15 @@ class ScreenCapture(
                 null
             }
             for ((w, h) in sizeCandidates(caps?.videoCapabilities)) {
-                for (full in listOf(true, false)) {
+                for (tier in intArrayOf(2, 1, 0)) {
                     var c: MediaCodec? = null
                     try {
                         c = MediaCodec.createByCodecName(info.name)
                         c.setCallback(codecCallback, handler)
-                        c.configure(format(w, h, caps, full), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        c.configure(format(w, h, caps, tier), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                         encW = w
                         encH = h
-                        Log.i(TAG, "인코더 ${info.name} ${w}x$h ${bitrate / 1000}kbps ${fps}fps (${if (full) "전체" else "최소"} 설정)")
+                        Log.i(TAG, "인코더 ${info.name} ${w}x$h ${bitrate / 1000}kbps ${fps}fps (${arrayOf("최소", "헤더 반복 없이", "전체")[tier]} 설정)")
                         return c
                     } catch (e: Exception) {
                         Log.w(TAG, "인코더 ${info.name} ${w}x$h 실패: $e")

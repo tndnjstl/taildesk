@@ -124,6 +124,9 @@
   (폰에는 `tailscale whois` 가 없어 세션 목록 자체는 IP 로 나온다).
 - 상태(`DesktopState`): 잠금 = `KeyguardManager.isKeyguardLocked`, 화면 꺼짐 = `screensaver`. 원격 입력이 오면 화면을 켠다
   (잠금 해제는 하지 않는다 — PIN 은 원격에서 사용자가 직접). 접속 중에는 부분 wake lock + 저지연 와이파이.
+- 파일 관리자·채팅·원격 동작(features): 시작 위치 = 공용 저장소·문서·받은 파일 폴더(`GetUserDirs` 에 바로 답함, 앱이 읽을 수 있는 곳만 보임),
+  휴지통·입력 차단·원격 재시작은 "지원 안 함"으로 바로 답하고, 화면 잠그기는 접근성 전역 동작. 시청자 채팅은 폰 알림(중요도 높음)으로 띄우고
+  알림의 [답장](RemoteInput) → `ChatReply`.
 - 서비스는 `specialUse` 포그라운드로 먼저 뜨고(부팅 직후에도 허용), 화면 공유 동의를 받으면 `mediaProjection` 유형을 더한다(안드로이드 14 규칙).
 - 부팅 후 자동 시작(선택, 기본 꺼짐) · 앱 업데이트 뒤 다시 시작. 잠금 부팅(LOCKED_BOOT) 상태에서는 시작하지 않는다.
 - 빌드: `crates/agent-android/build-android.sh` (NDK `aarch64-linux-android26-clang`, C++ 런타임 정적 링크, 16KB 정렬) 를 앱 Gradle 의

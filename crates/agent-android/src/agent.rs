@@ -453,6 +453,7 @@ fn handle_command(sh: &Shared, mapper: &mut InputMapper, evt_tx: &mpsc::Unbounde
         DesktopCommand::Trash { req, .. } => {
             let _ = evt_tx.send(DesktopEvent::TrashDone { req, error: Some("안드로이드 폰에는 휴지통이 없습니다 — 지우려면 삭제를 쓰세요".into()) });
         }
+        DesktopCommand::Chat { msg } => q.push(Op::Chat { from: msg.from, text: msg.text }),
         DesktopCommand::Action { req, action } => {
             let result = action_result(q, action);
             let _ = evt_tx.send(DesktopEvent::ActionResult { req, result });
@@ -525,6 +526,15 @@ mod tests {
         assert!(matches!(rx.try_recv().unwrap(), DesktopEvent::ActionResult { req: 4, result: Err(_) }));
         // 화면 잠그기는 접근성 전역 동작으로 Kotlin 에 간다
         assert_eq!(a.poll(Duration::from_millis(10)), Polled::Op(Op::Global { a: GlobalAction::LockScreen }));
+        // 채팅은 폰 알림으로
+        let msg = taildesk_proto::ChatMessage { id: 1, from: "macbook-pro(me)".into(), from_id: "s-1".into(), text: "안녕".into(), ts: 0 };
+        handle_command(&a.shared, &mut m, &tx, DesktopCommand::Chat { msg });
+        let op = a.poll(Duration::from_millis(10));
+        assert_eq!(op, Polled::Op(Op::Chat { from: "macbook-pro(me)".into(), text: "안녕".into() }));
+        if let Polled::Op(op) = op {
+            assert_eq!(op.to_json(), r#"{"op":"chat","from":"macbook-pro(me)","text":"안녕"}"#);
+        }
+        assert_eq!(KotlinEvent::parse(r#"{"ev":"chatReply","text":"네"}"#).unwrap().into_desktop(), DesktopEvent::ChatReply { text: "네".into() });
     }
 
     #[test]

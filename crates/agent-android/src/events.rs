@@ -8,6 +8,7 @@
 //! | `{"ev":"clipboardReply","req":1,"text":"…"\|null}` | `ClipboardReply` |
 //! | `{"ev":"kick","id":"s-…"\|"*"}` | `KickRequest` (알림의 [끊기]. `*` = 모두) |
 //! | `{"ev":"log","level":"warn","msg":"…"}` | `Log` |
+//! | `{"ev":"chatReply","text":"…"}` | `ChatReply` (채팅 알림에서 답장) |
 
 use serde::Deserialize;
 use taildesk_proto::{DesktopEvent, DesktopState, DisplayInfo};
@@ -39,6 +40,9 @@ pub enum KotlinEvent {
         level: String,
         msg: String,
     },
+    ChatReply {
+        text: String,
+    },
 }
 
 impl KotlinEvent {
@@ -55,6 +59,7 @@ impl KotlinEvent {
             KotlinEvent::ClipboardReply { req, text } => DesktopEvent::ClipboardReply { req, text },
             KotlinEvent::Kick { id } => DesktopEvent::KickRequest { id },
             KotlinEvent::Log { level, msg } => DesktopEvent::Log { level: if level.is_empty() { "info".into() } else { level }, msg },
+            KotlinEvent::ChatReply { text } => DesktopEvent::ChatReply { text },
         }
     }
 }

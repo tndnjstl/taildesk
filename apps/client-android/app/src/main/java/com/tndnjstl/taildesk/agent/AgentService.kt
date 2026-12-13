@@ -5,6 +5,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.RemoteInput
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.ClipboardManager
@@ -49,6 +50,10 @@ class AgentService : Service() {
         const val ACTION_PROJECTION = "com.tndnjstl.taildesk.agent.PROJECTION"
         const val ACTION_STOP_PROJECTION = "com.tndnjstl.taildesk.agent.STOP_PROJECTION"
         const val ACTION_KICK = "com.tndnjstl.taildesk.agent.KICK"
+        const val ACTION_CHAT_REPLY = "com.tndnjstl.taildesk.agent.CHAT_REPLY"
+        private const val KEY_CHAT_REPLY = "reply"
+        private const val CHAT_NOTIFY_ID = 3
+        private const val CH_CHAT = "agent_chat"
         private const val EXTRA_CODE = "resultCode"
         private const val EXTRA_DATA = "resultData"
         private const val EXTRA_ID = "id"
@@ -198,6 +203,15 @@ class AgentService : Service() {
                 if (instance == null || !NativeAgent.isEnabled()) stopSelf()
                 return START_STICKY
             }
+            ACTION_CHAT_REPLY -> {
+                // 채팅 알림의 [답장] → 원격 시청자들에게
+                val text = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_CHAT_REPLY)?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty()) {
+                    NativeAgent.event(JSONObject().put("ev", "chatReply").put("text", text))
+                    showChat("나", text)
+                }
+                return START_STICKY
+            }
             ACTION_STOP_PROJECTION -> {
                 screen.post { capture?.stopProjection() }
                 main.post { goForeground(false) }
@@ -242,6 +256,8 @@ class AgentService : Service() {
     /** 끄기: 세션에 '끊김'을 알리고 정리 */
     private fun shutdown() {
         polling = false
+        getSystemService(NotificationManager::class.java).cancel(CHAT_NOTIFY_ID)
+        chatLines.clear()
         screen.post { capture?.release() }
         thread(name = "td-stop") {
             if (NativeAgent.available) NativeAgent.nativeStop(5000)
@@ -403,6 +419,11 @@ class AgentService : Service() {
                     am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
                 }
             }
+            "chat" -> {
+                val from = op.optString("from")
+                val text = op.optString("text")
+                main.post { showChat(from, text) }
+            }
             "media" -> {
                 val code = when (op.optString("k")) {
                     "playPause" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
@@ -553,6 +574,39 @@ class AgentService : Service() {
         wifiLock = null
     }
 
+    // ── 채팅 (원격 시청자 ↔ 폰) ────────────────────────────
+
+    private val chatLines = ArrayDeque<Pair<String, String>>()
+
+    /** 채팅 알림: 최근 몇 줄 + [답장] (RemoteInput). from = "나" 면 내가 보낸 답장 */
+    private fun showChat(from: String, text: String) {
+        ensureChannels()
+        chatLines.addLast(from to text)
+        while (chatLines.size > 6) chatLines.removeFirst()
+        val style = Notification.InboxStyle()
+        for ((f, t) in chatLines) style.addLine("$f: $t")
+        val reply = RemoteInput.Builder(KEY_CHAT_REPLY).setLabel("답장").build()
+        val replyIntent = PendingIntent.getService(
+            this, 30,
+            Intent(this, AgentService::class.java).setAction(ACTION_CHAT_REPLY),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+        )
+        val n = Notification.Builder(this, CH_CHAT)
+            .setSmallIcon(R.drawable.ic_notify)
+            .setContentTitle(if (from == "나") "원격 채팅" else "$from 님의 채팅")
+            .setContentText(text)
+            .setStyle(style)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(from == "나")
+            .addAction(Notification.Action.Builder(null, "답장", replyIntent).addRemoteInput(reply).build())
+            .build()
+        try {
+            getSystemService(NotificationManager::class.java).notify(CHAT_NOTIFY_ID, n)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "채팅 알림 실패 (알림 권한 없음)", e)
+        }
+    }
+
     // ── 알림 (배너 대체) ────────────────────────────────────
 
     private fun ensureChannels() {
@@ -561,6 +615,11 @@ class AgentService : Service() {
             nm.createNotificationChannel(NotificationChannel(CH_IDLE, "원격 허용 (대기)", NotificationManager.IMPORTANCE_LOW).apply {
                 description = "이 폰 원격 허용이 켜져 있을 때"
                 setShowBadge(false)
+            })
+        }
+        if (nm.getNotificationChannel(CH_CHAT) == null) {
+            nm.createNotificationChannel(NotificationChannel(CH_CHAT, "원격 채팅", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "원격으로 보는 사람이 보낸 채팅 (알림에서 바로 답장)"
             })
         }
         if (nm.getNotificationChannel(CH_ACTIVE) == null) {
