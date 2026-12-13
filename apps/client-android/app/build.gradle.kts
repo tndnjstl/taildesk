@@ -10,6 +10,10 @@ plugins {
 val webDist = rootProject.file("../../client/dist")
 val webAssetsDir = layout.buildDirectory.dir("generated/taildeskWeb")
 
+// 안드로이드 에이전트(이 폰 원격 허용) Rust 공유 라이브러리 → jniLibs (crates/agent-android/build-android.sh)
+val rustAgentScript = rootProject.file("../../crates/agent-android/build-android.sh")
+val rustJniLibsDir = layout.buildDirectory.dir("generated/rustJniLibs")
+
 // 서명 키: 저장소 밖의 속성 파일 (기본 ~/.android/taildesk-release.properties, build.sh 가 처음에 만든다).
 // 없으면 안드로이드 디버그 키로 서명한다.
 val signingProps = Properties().apply {
@@ -59,6 +63,7 @@ android {
     }
 
     sourceSets["main"].assets.srcDir(webAssetsDir)
+    sourceSets["main"].jniLibs.srcDir(rustJniLibsDir)
 
     lint {
         checkReleaseBuilds = false
@@ -77,7 +82,15 @@ val copyWebClient by tasks.registering(Sync::class) {
     from(webDist)
     into(webAssetsDir)
 }
-tasks.named("preBuild") { dependsOn(copyWebClient) }
+// cargo 가 바뀐 것만 다시 빌드하므로 매번 부른다. TAILDESK_SKIP_RUST=1 이면 이미 만든 .so 를 그대로 쓴다.
+val buildRustAgent by tasks.registering(Exec::class) {
+    description = "crates/agent-android → libtaildesk_agent.so (arm64-v8a)"
+    val outDir = rustJniLibsDir.get().asFile
+    onlyIf { System.getenv("TAILDESK_SKIP_RUST") != "1" }
+    commandLine("bash", rustAgentScript.absolutePath, outDir.absolutePath)
+    outputs.upToDateWhen { false }
+}
+tasks.named("preBuild") { dependsOn(copyWebClient, buildRustAgent) }
 
 dependencies {
     implementation("androidx.webkit:webkit:1.12.1")

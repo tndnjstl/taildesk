@@ -14,6 +14,10 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -29,6 +33,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.core.view.ViewCompat
@@ -38,7 +43,11 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.tndnjstl.taildesk.agent.AgentActivity
+import com.tndnjstl.taildesk.agent.AgentPrefs
+import com.tndnjstl.taildesk.agent.NativeAgent
 import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
@@ -50,6 +59,7 @@ import java.util.concurrent.TimeUnit
  * - window.taildeskNative (docs/PROTOCOL.md 5장): addJavascriptInterface + Promise 로 감싼 JS 주입
  * - 뷰어(#/view/…)일 때 몰입형 전체 화면 + 화면 켜짐 유지
  * - 뒤로 가기: 뷰어면 웹 history back, 대시보드면 종료
+ * - 대시보드 오른쪽 아래 '이 폰 원격' 칩 → AgentActivity (이 폰을 원격으로 열어 주는 에이전트 설정)
  *
  * adb 로 시험할 때 쓸 수 있는 인텐트 값:
  *   --es seedHosts "hp-windows,100.126.63.121"   기본 호스트 목록 바꾸기 (저장됨, "default" 면 기본값으로)
@@ -91,6 +101,11 @@ class MainActivity : Activity() {
                 clipboardRead: function () { return call(function () { return String(A.clipboardRead()); }); },
                 clipboardWrite: function (text) {
                   return call(function () { A.clipboardWrite(text == null ? "" : String(text)); });
+                },
+                // 이 폰 원격 허용 (안드로이드 에이전트): 상태 조회와 설정 화면 열기
+                agent: {
+                  status: function () { return call(function () { return JSON.parse(A.agentStatus()); }); },
+                  open: function () { return call(function () { A.openAgentSettings(); }); }
                 }
               };
             })();
@@ -108,6 +123,8 @@ class MainActivity : Activity() {
     private var startRoute = ""
     private var backCallback: Any? = null
     private val main = Handler(Looper.getMainLooper())
+    private lateinit var agentChip: TextView
+    private var imeVisible = false
 
     // ── 수명 ────────────────────────────────────────────────
 
@@ -129,11 +146,14 @@ class MainActivity : Activity() {
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+            imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            updateAgentChip()
             WindowInsetsCompat.CONSUMED
         }
 
         WebView.setWebContentsDebuggingEnabled((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0)
         createWebView()
+        createAgentChip()
         registerBack()
         loadStart()
     }
@@ -155,9 +175,11 @@ class MainActivity : Activity() {
         super.onResume()
         webView.onResume()
         if (inViewer) applyViewerMode()
+        main.post(chipTicker)
     }
 
     override fun onPause() {
+        main.removeCallbacks(chipTicker)
         webView.onPause()
         super.onPause()
     }
@@ -303,6 +325,7 @@ class MainActivity : Activity() {
                 view.setBackgroundColor(BG)
                 root.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
                 applyViewerMode()
+                updateAgentChip()
             }
 
             override fun onHideCustomView() {
@@ -338,6 +361,7 @@ class MainActivity : Activity() {
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
         if (!inViewer) applyNormalMode()
+        updateAgentChip()
     }
 
     private fun loadStart() {
@@ -396,6 +420,7 @@ class MainActivity : Activity() {
         val viewer = frag.startsWith("/view/") || frag.startsWith("view/")
         if (viewer == inViewer) return
         inViewer = viewer
+        updateAgentChip()
         if (viewer) applyViewerMode() else if (customView == null) applyNormalMode()
         // 뷰어에 있는 동안만 포그라운드 서비스로 연결 유지 (다른 앱으로 전환해도 끊기지 않게)
         if (viewer) {
@@ -428,6 +453,72 @@ class MainActivity : Activity() {
         val c = WindowCompat.getInsetsController(window, window.decorView)
         c.show(WindowInsetsCompat.Type.systemBars())
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    // ── '이 폰 원격' 칩 (대시보드에서만) ─────────────────────
+
+    private fun dp(v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+
+    private fun createAgentChip() {
+        agentChip = TextView(this).apply {
+            setTextColor(0xFFE6E8EE.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            background = GradientDrawable().apply {
+                setColor(0xF0151922.toInt())
+                setStroke(dp(1), 0xFF2A3040.toInt())
+                cornerRadius = dp(20).toFloat()
+            }
+            elevation = dp(6).toFloat()
+            contentDescription = "이 폰 원격 허용 설정"
+            setOnClickListener { openAgentSettings() }
+        }
+        root.addView(
+            agentChip,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(dp(16), dp(16), dp(16), dp(16))
+            },
+        )
+        updateAgentChip()
+    }
+
+    private val chipTicker = object : Runnable {
+        override fun run() {
+            updateAgentChip()
+            main.postDelayed(this, 2000)
+        }
+    }
+
+    private fun updateAgentChip() {
+        if (!::agentChip.isInitialized) return
+        val show = !inViewer && customView == null && !imeVisible
+        agentChip.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        val st = agentStatusJson()
+        val on = st.optBoolean("enabled")
+        val n = st.optJSONArray("sessions")?.length() ?: 0
+        val (dot, label) = when {
+            !on -> 0xFF6B7280.toInt() to "꺼짐"
+            n > 0 -> 0xFFF2A33A.toInt() to "${n}명 보는 중"
+            st.optBoolean("listening") -> 0xFF3FB950.toInt() to "켜짐"
+            else -> 0xFFF2A33A.toInt() to "켜는 중"
+        }
+        val text = android.text.SpannableString("●  이 폰 원격 · $label")
+        text.setSpan(android.text.style.ForegroundColorSpan(dot), 0, 1, 0)
+        agentChip.text = text
+    }
+
+    /** 칩·웹 다리용 상태: 네이티브 상태 + 사용자가 켰는지 */
+    private fun agentStatusJson(): JSONObject {
+        val st = NativeAgent.status()
+        st.put("enabled", AgentPrefs.enabled(this))
+        st.put("available", NativeAgent.available)
+        return st
+    }
+
+    private fun openAgentSettings() {
+        startActivity(Intent(this, AgentActivity::class.java))
     }
 
     // ── 뒤로 가기 ───────────────────────────────────────────
@@ -500,6 +591,14 @@ class MainActivity : Activity() {
                 val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("TailDesk", text ?: ""))
             }
+        }
+
+        @JavascriptInterface
+        fun agentStatus(): String = agentStatusJson().toString()
+
+        @JavascriptInterface
+        fun openAgentSettings() {
+            main.post { this@MainActivity.openAgentSettings() }
         }
     }
 }

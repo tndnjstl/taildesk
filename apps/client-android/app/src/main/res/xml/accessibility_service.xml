@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TailDesk 원격 조작 (InputService): 원격 터치·키 입력 실행, 복사 감지, 저속 화면 (takeScreenshot) -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeViewClicked|typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows|flagReportViewIds"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:description="@string/agent_a11y_desc"
+    android:isAccessibilityTool="false"
+    android:notificationTimeout="100"
+    android:summary="@string/agent_a11y_summary" />

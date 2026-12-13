@@ -7,6 +7,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 이 폰 원격 허용 (AgentService): 화면 공유·부팅 후 시작·접속 중 깨어 있기·배터리 최적화 제외 요청 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:allowBackup="true"
@@ -41,5 +46,62 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="원격 데스크톱 연결 유지 (사용자가 보고 있는 원격 화면 세션)" />
         </service>
+
+        <!-- ===== 이 폰 원격 허용 (안드로이드 에이전트) ===== -->
+        <activity
+            android:name=".agent.AgentActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:exported="true"
+            android:label="이 폰 원격 허용"
+            android:launchMode="singleTop" />
+
+        <!-- 화면 공유 동의 창만 띄우는 투명 액티비티 -->
+        <activity
+            android:name=".agent.ProjectionRequestActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="false"
+            android:taskAffinity="com.tndnjstl.taildesk.projection"
+            android:theme="@style/Theme.TailDesk.Transparent" />
+
+        <!-- 백그라운드에서 클립보드를 읽으려고 잠깐 앞에 나오는 투명 액티비티 -->
+        <activity
+            android:name=".agent.ClipboardReaderActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity="com.tndnjstl.taildesk.clipboard"
+            android:theme="@style/Theme.TailDesk.Transparent" />
+
+        <service
+            android:name=".agent.AgentService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="사용자가 켠 원격 접속 허용: 같은 테일넷의 기기에서 오는 원격 데스크톱 연결을 받는 서버" />
+        </service>
+
+        <service
+            android:name=".agent.InputService"
+            android:exported="true"
+            android:label="TailDesk 원격 조작"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service" />
+        </service>
+
+        <receiver
+            android:name=".agent.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

@@ -2,4 +2,6 @@
 <resources>
     <string name="app_name">TailDesk</string>
     <string name="choose_file">보낼 파일 선택</string>
+    <string name="agent_a11y_desc">TailDesk \'이 폰 원격 허용\'이 켜져 있을 때, 같은 테일넷의 다른 기기에서 보낸 터치·뒤로·홈·글자 입력을 이 폰에 대신 실행합니다. 화면 공유를 허용하지 않았을 때는 저속 화면을 찍는 데도 씁니다. 원격 접속이 없으면 아무것도 하지 않으며, 화면 내용을 저장하거나 밖으로 보내지 않습니다 (원격 시청자에게 보내는 화면 제외).</string>
+    <string name="agent_a11y_summary">원격 접속한 기기의 터치·키 입력 실행</string>
 </resources>
