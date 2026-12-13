@@ -97,3 +97,29 @@ async fn abr_reacts_to_loss() {
     assert!(agent.probe.stats().encoding_updates >= 2, "SetEncoding 으로 인코더에 전달");
     agent.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rtt_from_receiver_reports() {
+    common::init_log();
+    let agent = Agent::start(false).await;
+    let url = agent.ws();
+
+    // 클라이언트가 받은 SR 을 150ms 늦게 처리 → RR 의 DLSR 이 그만큼 짧아져 에이전트가 재는 RTT ≈ 150ms
+    let client = tokio::spawn(testclient::run(Options { rtcp_delay_ms: 150, ..opts(&url, "지연", 8.0) }));
+    let mut seen = 0;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        seen = agent.json("/api/info").await["media"]["rttMs"].as_u64().unwrap_or(0);
+        if seen > 0 {
+            break;
+        }
+    }
+    let r = client.await.unwrap().unwrap();
+    let rtts: Vec<u32> = r.media.iter().map(|(_, m)| m.rtt_ms).collect();
+    println!("[RTT] /api/info {seen}ms · 클라이언트가 받은 media RTT {rtts:?}");
+    assert!(r.ok(), "{:?}", r.errors);
+    assert!((100..400).contains(&seen), "/api/info 의 RTT 가 주입한 지연(150ms) 근처여야 함: {seen}");
+    // 목표가 그대로여도 통계 패널용 media 가 다시 와서 RTT 가 보여야 함
+    assert!(rtts.iter().any(|&ms| (100..400).contains(&ms)), "클라이언트에 RTT 가 전달돼야 함: {rtts:?}");
+    agent.stop().await.unwrap();
+}

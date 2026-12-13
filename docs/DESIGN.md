@@ -68,6 +68,8 @@
   - 맥: ScreenCaptureKit 별도 SCStream(`capturesAudio`, `excludesCurrentProcessAudio`, 48k 스테레오). 영상 스트림과 따로라
     화면 바꿈·설정 변경에도 끊기지 않는다. 권한은 화면 기록과 같다.
   - 윈도우: 헬퍼(콘솔 세션) 안에서 WASAPI 루프백(기본 렌더 장치, 공유 모드, `AUTOCONVERTPCM` 으로 48k float 스테레오).
+    48k float 를 거절하는 드라이버면 장치 믹스 형식으로 열고 직접 변환(정수→float, 채널 맞춤, 표본율 변환).
+    10ms 폴링, 기본 장치가 바뀌거나 오류가 나면 3초 안에 다시 연다.
   - 공통 `media::audio::AudioPacer`: 장치 PCM → 20ms Opus. 장치가 조용해 데이터를 안 주면(루프백은 무음 때 버퍼가 없음)
     벽시계에 맞춰 무음 패킷을 채우고, 장치 시계가 벽시계와 어긋나면 기준을 옮긴다.
   - 클라이언트: 소리 기본 켬, 툴바에 켬/끔·볼륨. 자동재생 정책은 '연결' 클릭(사용자 제스처) 때 `<audio>` 를 미리 play() 하고,
@@ -77,17 +79,22 @@
     `AllowFrameReordering=false`(B 프레임 없음), Constrained Baseline, 요청 때만 IDR(ForceKeyFrame), AverageBitRate·DataRateLimits·
     ExpectedFrameRate 를 세션 재생성 없이 변경. SCK 의 NV12 IOSurface 픽셀 버퍼를 **복사 없이** 넣고 AVCC → Annex-B(+SPS/PPS).
   - 윈도우: Media Foundation H.264 인코더 MFT — 하드웨어 MFT 우선(NVENC 등), 비동기 MFT 이벤트 펌프, ICodecAPI 로 저지연·CBR·
-    MeanBitRate·B 프레임 0·ForceKeyFrame. 입력은 기존 GPU 경로(D3D11 비디오 프로세서 BGRA→NV12)의 NV12.
-  - 세션 생성 실패·연속 인코딩 오류면 openh264 로 자동 폴백. `TAILDESK_ENCODER=software` 로 강제 가능.
+    MeanBitRate·B 프레임 0·ForceKeyFrame, Baseline. 입력은 기존 GPU 경로(D3D11 비디오 프로세서 BGRA→NV12)의 NV12 를
+    시스템 메모리로 읽어 넣는다(복사 없는 D3D 표면 입력은 아직 아님). fps 변경은 MFT 를 다시 만들지 않고 비트레이트를 보정해 흉내.
+    출력은 Annex-B 로 정리(SPS/PPS 보장, AUD·filler 제거).
+  - 세션 생성 실패·연속 인코딩 오류(윈도우는 30프레임 연속 무출력도)면 openh264 로 자동 폴백 — 같은 헬퍼 안에서는 다시 하드웨어로
+    돌아가지 않는다. `TAILDESK_ENCODER=software` 로 강제 가능.
   - 실제 인코더는 로그와 `DesktopEvent::MediaInfo` → `/api/info` 의 `media.videoEncoder`·`hardware`.
-- **자동 화질(ABR, `agent-core/src/abr.rs`)**: 시청자마다 RTCP RR(손실률·지터·LSR/DLSR→RTT)을 모아 1초마다 가장 나쁜 시청자 기준으로
+- **자동 화질(ABR, `agent-core/src/abr.rs`)**: 시청자마다 RTCP RR(손실률·지터·LSR/DLSR→RTT, 시청자가 SR 을 받아야 LSR 이 채워짐)을 모아 1초마다 가장 나쁜 시청자 기준으로
   공통 목표(비트레이트·fps)를 정한다. 손실 > 5% → ×0.8(초당 최대 1번), 손실 < 1% 가 5초 → ×1.1(상한 = 사용자가 고른 품질),
   지연(RTT − 최근 30초 최소 RTT) > 250ms 또는 지터 > 50ms → 올리지 않음, > 500ms → ×0.9. 패킷이 적은 구간(정지 화면)의
   손실률은 믿지 않는다. 하한 200 kbps, 목표가 상한의 절반 아래면 fps 도 비율만큼(최소 10). 소프트웨어 인코더면 자동일 때 fps 상한 30.
   - 비트레이트·fps 변경은 키프레임 없이(openh264 도 `SetOption` 으로 실행 중 변경), 해상도(scale)가 바뀔 때만 키프레임.
   - 클라이언트 '자동' 프리셋 = `quality{auto:true}`(상한 12 Mbps·60fps), 통계 패널에 지금 목표·인코더·손실·RTT.
+    `media` 는 목표가 바뀔 때 + 손실·RTT 가 바뀌었으면 2초마다 다시 보낸다.
   - 시험: `testclient --loss 0.15 --loss-start 3 --loss-secs 8` (받은 영상 RTP 를 interceptor 맨 앞에서 버려 RR 손실로 보이게, NACK 끔),
-    종단 시험 `agent-core/tests/media.rs`.
+    `testclient --rtcp-delay-ms 150` (받은 SR 을 늦게 처리해 RTT 가 늘어 보이게), 종단 시험 `agent-core/tests/media.rs`.
+  - 윈도우 개발용: `run --log <파일>`, `TAILDESK_DEV_MOTION=1`(합성 움직임 화면으로 인코더 부하 측정), `selftest --bench`(하드웨어 인코더 포함).
 
 ## 윈도우 에이전트 (agent-win)
 

@@ -108,7 +108,12 @@ struct State {
     media: MediaInfo,
     /// (media) 플랫폼 소리 캡처 켜 둔 상태
     audio_on: bool,
+    /// (media) 마지막으로 시청자에게 보낸 media 상태 (손실·RTT 가 바뀌면 2초마다 다시 보냄)
+    media_sent: Option<(Instant, MediaStatus)>,
 }
+
+/// (media) 목표가 그대로여도 손실·RTT 가 바뀌었으면 이 간격으로 media 를 다시 보낸다
+const MEDIA_REFRESH: Duration = Duration::from_secs(2);
 
 pub struct Core {
     pub cfg: AgentConfig,
@@ -165,6 +170,7 @@ impl Core {
                 abr: Abr::new(EncodingParams::default().bitrate, SOFTWARE_AUTO_MAX_FPS.min(EncodingParams::default().fps)),
                 media: MediaInfo::default(),
                 audio_on: false,
+                media_sent: None,
             }),
             pending: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
@@ -457,12 +463,28 @@ impl Core {
             );
             self.send(DesktopCommand::SetEncoding(p));
             self.broadcast_media();
+        } else {
+            // 목표는 그대로지만 손실·RTT 가 바뀌었으면 (통계 패널용) 가끔 다시 알린다
+            let stale = {
+                let st = self.lock();
+                let m = media_status_of(&st);
+                st.viewers.values().any(|v| v.connected)
+                    && st.media_sent.as_ref().is_none_or(|(t, last)| now.saturating_duration_since(*t) >= MEDIA_REFRESH && *last != m)
+            };
+            if stale {
+                self.broadcast_media();
+            }
         }
     }
 
     /// 모든 시청자에 media 상태
     pub fn broadcast_media(&self) {
-        let m = self.media_status();
+        let m = {
+            let mut st = self.lock();
+            let m = media_status_of(&st);
+            st.media_sent = Some((Instant::now(), m.clone()));
+            m
+        };
         self.broadcast(AgentControl::Media(m));
     }
 

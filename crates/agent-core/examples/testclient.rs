@@ -72,6 +72,9 @@ struct Args {
     /// 손실 주입 시간 (초, 0 = 끝까지)
     #[arg(long, default_value_t = 0.0)]
     loss_secs: f64,
+    /// 받은 RTCP 를 이만큼(ms) 늦게 처리해 지연을 흉내 (에이전트가 재는 RTT 가 그만큼 늘어남)
+    #[arg(long, default_value_t = 0)]
+    rtcp_delay_ms: u64,
 }
 
 /// 상대가 testagent(testdesk 가짜 데스크톱)인지 `/api/info` 로 확인. 응답이 없으면 None.
@@ -141,6 +144,7 @@ async fn main() {
         send_file,
         audio: a.audio,
         loss: a.loss.map(|rate| LossPlan { rate: rate.clamp(0.0, 1.0), start: a.loss_start, secs: a.loss_secs }),
+        rtcp_delay_ms: a.rtcp_delay_ms,
         script: Vec::new(),
     };
     let url = opts.url.clone();

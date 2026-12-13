@@ -24,7 +24,7 @@ use taildesk_proto::{
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
-use webrtc::api::interceptor_registry::{configure_rtcp_reports, configure_twcc_receiver_only, register_default_interceptors};
+use webrtc::api::interceptor_registry::{configure_nack, configure_rtcp_reports, configure_twcc_receiver_only, register_default_interceptors};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
@@ -71,6 +71,8 @@ pub struct Options {
     pub audio: bool,
     /// 인위적 영상 RTP 손실 (None = 주입 안 함)
     pub loss: Option<LossPlan>,
+    /// 받은 RTCP(에이전트의 SR)를 이만큼 늦게 처리 → 에이전트가 RR 로 재는 RTT 가 그만큼 늘어난다 (지연 흉내, 0 = 안 함)
+    pub rtcp_delay_ms: u64,
     /// 연결되면 차례로 실행할 단계 (파일 관리자·채팅·원격 동작 시험). 다 끝나면 일찍 끝낸다
     pub script: Vec<Step>,
 }
@@ -128,6 +130,7 @@ impl Default for Options {
             send_file: None,
             audio: false,
             loss: None,
+            rtcp_delay_ms: 0,
             script: Vec::new(),
         }
     }
@@ -500,9 +503,10 @@ async fn read_audio(track: Arc<TrackRemote>, rep: Shared, started: Instant) {
     }
 }
 
-/// 손실 주입 상태 (interceptor 와 공유)
+/// 손실·지연 흉내 상태 (interceptor 와 공유)
 struct Dropper {
-    plan: LossPlan,
+    plan: Option<LossPlan>,
+    rtcp_delay: Duration,
     t0: Instant,
     rng: AtomicU64,
     dropped: AtomicU64,
@@ -510,8 +514,9 @@ struct Dropper {
 
 impl Dropper {
     fn drop_now(&self) -> bool {
+        let Some(plan) = self.plan else { return false };
         let t = self.t0.elapsed().as_secs_f64();
-        if t < self.plan.start || (self.plan.secs > 0.0 && t >= self.plan.start + self.plan.secs) {
+        if t < plan.start || (plan.secs > 0.0 && t >= plan.start + plan.secs) {
             return false;
         }
         // xorshift64 (재현 가능한 의사 난수)
@@ -520,7 +525,7 @@ impl Dropper {
         x ^= x >> 7;
         x ^= x << 17;
         self.rng.store(x, Ordering::Relaxed);
-        let hit = ((x >> 11) as f64 / (1u64 << 53) as f64) < self.plan.rate;
+        let hit = ((x >> 11) as f64 / (1u64 << 53) as f64) < plan.rate;
         if hit {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -534,6 +539,23 @@ struct DropReader {
     inner: Arc<dyn RTPReader + Send + Sync>,
     d: Arc<Dropper>,
 }
+struct DelayRtcpReader {
+    inner: Arc<dyn RTCPReader + Send + Sync>,
+    delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl RTCPReader for DelayRtcpReader {
+    async fn read(
+        &self,
+        buf: &mut [u8],
+        attributes: &Attributes,
+    ) -> Result<(Vec<Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>>, Attributes), webrtc::interceptor::Error> {
+        let r = self.inner.read(buf, attributes).await?;
+        tokio::time::sleep(self.delay).await;
+        Ok(r)
+    }
+}
 
 impl InterceptorBuilder for DropBuilder {
     fn build(&self, _id: &str) -> Result<Arc<dyn Interceptor + Send + Sync>, webrtc::interceptor::Error> {
@@ -544,7 +566,12 @@ impl InterceptorBuilder for DropBuilder {
 #[async_trait::async_trait]
 impl Interceptor for DropInterceptor {
     async fn bind_rtcp_reader(&self, reader: Arc<dyn RTCPReader + Send + Sync>) -> Arc<dyn RTCPReader + Send + Sync> {
-        reader
+        // 맨 앞(네트워크 쪽)에서 늦추면 뒤의 수신 보고 interceptor 가 SR 을 늦게 본다 → RR 의 DLSR 이 짧아져 RTT 가 늘어 보임
+        if self.0.rtcp_delay.is_zero() {
+            reader
+        } else {
+            Arc::new(DelayRtcpReader { inner: reader, delay: self.0.rtcp_delay })
+        }
     }
     async fn bind_rtcp_writer(&self, writer: Arc<dyn RTCPWriter + Send + Sync>) -> Arc<dyn RTCPWriter + Send + Sync> {
         writer
@@ -651,12 +678,23 @@ pub async fn run(opts: Options) -> anyhow::Result<Report> {
     wtx.send(Message::Text(serde_json::to_string(&hello)?.into())).await?;
 
     let mut m = crate::rtc::media_engine()?;
-    let dropper = opts.loss.map(|plan| Arc::new(Dropper { plan, t0: started, rng: AtomicU64::new(0x9E37_79B9_7F4A_7C15), dropped: AtomicU64::new(0) }));
+    let dropper = (opts.loss.is_some() || opts.rtcp_delay_ms > 0).then(|| {
+        Arc::new(Dropper {
+            plan: opts.loss,
+            rtcp_delay: Duration::from_millis(opts.rtcp_delay_ms),
+            t0: started,
+            rng: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
+            dropped: AtomicU64::new(0),
+        })
+    });
     let reg = match &dropper {
-        // 손실 주입: 버리는 interceptor 를 맨 앞(네트워크 쪽)에 두고 NACK 은 뺀다
+        // 손실·지연 흉내: interceptor 를 맨 앞(네트워크 쪽)에 둔다. 손실 주입이면 NACK 은 뺀다 (재전송이 손실을 메우지 않게)
         Some(d) => {
             let mut reg = Registry::new();
             reg.add(Box::new(DropBuilder(d.clone())));
+            if opts.loss.is_none() {
+                reg = configure_nack(reg, &mut m);
+            }
             let reg = configure_rtcp_reports(reg);
             configure_twcc_receiver_only(reg, &mut m)?
         }
@@ -714,10 +752,12 @@ pub async fn run(opts: Options) -> anyhow::Result<Report> {
         let rep2 = rep.clone();
         let out = opts.out.clone();
         let pc_weak = Arc::downgrade(&pc);
-        pc.on_track(Box::new(move |track, _, _| {
+        pc.on_track(Box::new(move |track, receiver, _| {
             let rep = rep2.clone();
             let out = out.clone();
             let pc_weak = pc_weak.clone();
+            // 받은 RTCP(SR)를 읽어 줘야 수신 보고 interceptor 가 SR 을 보고 RR 에 LSR/DLSR 을 넣는다 (없으면 에이전트가 RTT 를 모름)
+            tokio::spawn(async move { while receiver.read_rtcp().await.is_ok() {} });
             if track.kind() == RTPCodecType::Audio {
                 tokio::spawn(read_audio(track, rep, started));
                 return Box::pin(async {});

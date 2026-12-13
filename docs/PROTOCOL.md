@@ -24,7 +24,7 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
 
 - **에이전트가 offer** 를 만든다: 비디오 m-line 하나(sendonly, H.264 `packetization-mode=1;profile-level-id=42e01f;level-asymmetry-allowed=1`)
   + 오디오 m-line 하나(sendonly, Opus PT 111 `opus/48000/2`, `minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1`, 20ms 프레임)
-  + 데이터채널 3개 (에이전트가 생성, 클라는 `ondatachannel` 로 받음).
+  + 데이터채널 (input·control·file, 새 에이전트는 fs 도 — 에이전트가 생성, 클라는 `ondatachannel` 로 받음).
   - 소리 트랙은 스트림 id 가 영상(`taildesk`)과 다른 `taildesk-audio` 다 (브라우저가 립싱크로 영상을 늦추지 않게).
     클라는 영상·소리 트랙을 각자 `new MediaStream([track])` 으로 나눠 붙이는 게 좋다.
   - 소리 RTP 는 클라가 control 로 `{"t":"audio","on":true}` 를 보내야 흐른다 (기본 꺼짐 — 아무도 안 들으면 캡처 안 함).
@@ -72,7 +72,7 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
 | `{"t":"state","state":DesktopState}` | 로그인 화면/잠금/사용자 전환 등 |
 | `{"t":"quality","maxBitrate":8000000,"maxFps":30,"scale":1.0,"auto":true}` | 적용된 품질. `auto` = 자동 화질(이때 maxBitrate·maxFps 는 **상한**) |
 | `{"t":"audio","on":true,"available":true}` | 내 세션의 소리 켬 상태 (접속 직후 `on:false` + audio 요청 응답). `available:false` = 이 PC 는 소리를 못 보냄 |
-| `{"t":"media", MediaStatus}` | 인코더·지금 목표 비트레이트/fps·손실·RTT·소리 상태 (접속 직후 + 자동 화질이 바꿀 때 등, 최대 초당 1번 정도) |
+| `{"t":"media", MediaStatus}` | 인코더·지금 목표 비트레이트/fps·손실·RTT·소리 상태 (접속 직후 + 목표가 바뀔 때, 목표가 그대로여도 손실·RTT 가 바뀌었으면 2초마다, 최대 초당 1번 정도) |
 | `{"t":"viewOnly","on":true}` | 내 세션 보기 전용 상태 |
 | `{"t":"notice","level":"info","text":"…"}` | 알림 |
 | `{"t":"fileStatus","id":"…","ok":true,"path":"C:\\Users\\mira\\Downloads\\a.zip","received":123}` | 파일 결과 |
