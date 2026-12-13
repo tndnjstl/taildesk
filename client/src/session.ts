@@ -1,5 +1,5 @@
 // 연결 계층 (docs/PROTOCOL.md 1~2장).
-// WebSocket 시그널링 → RTCPeerConnection(에이전트가 offer) → 데이터채널 input/control/file + H.264 영상.
+// WebSocket 시그널링 → RTCPeerConnection(에이전트가 offer) → 데이터채널 input/control/file + H.264 영상 (+ Opus 소리).
 // 끊기면 3초 뒤 재접속 (kicked 를 받았으면 재접속하지 않음). control 의 ping/pong 으로 RTT 측정.
 import { clientInfo } from './env';
 import { wsUrl } from './hosts';
@@ -31,7 +31,10 @@ export interface SessionHandlers {
   status?(s: Status, detail: string): void;
   welcome?(w: { sessionId: string; host: HostInfo; you: SessionInfo }): void;
   control?(m: AgentControl): void;
+  /** 영상 트랙 (영상만 든 스트림) */
   stream?(s: MediaStream): void;
+  /** (media) 소리 트랙 (소리만 든 스트림). 에이전트에 audio on 을 보내야 패킷이 흐른다 */
+  audio?(s: MediaStream): void;
   /** input/control 채널이 열림 (재연결 포함) */
   ready?(): void;
   rtt?(ms: number): void;
@@ -57,6 +60,8 @@ export class RemoteSession {
   lastRtt = 0;
   kickedReason = '';
   everConnected = false;
+  /** (media) 마지막 offer 에 소리(m=audio)가 있었나 — 구버전 에이전트는 없음 */
+  offerHasAudio = false;
 
   private ws: WebSocket | null = null;
   private gen = 0;
@@ -174,6 +179,7 @@ export class RemoteSession {
         break;
       case 'offer': {
         const pc = this.ensurePc(gen);
+        this.offerHasAudio = /^m=audio /m.test(msg.sdp);
         try {
           await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
           if (gen !== this.gen) return;
@@ -224,6 +230,11 @@ export class RemoteSession {
     };
     pc.ontrack = (e) => {
       if (gen !== this.gen) return;
+      // 영상·소리를 각자 스트림으로 (같은 스트림이면 소리 트랙이 video 요소에 섞임)
+      if (e.track.kind === 'audio') {
+        this.h.audio?.(new MediaStream([e.track]));
+        return;
+      }
       // 지연 최소화: 지터 버퍼 목표 0
       const r = e.receiver as RTCRtpReceiver & { playoutDelayHint?: number; jitterBufferTarget?: number | null };
       try {
@@ -232,8 +243,7 @@ export class RemoteSession {
       } catch {
         /* 지원 안 함 */
       }
-      const stream = e.streams[0] || new MediaStream([e.track]);
-      this.h.stream?.(stream);
+      this.h.stream?.(new MediaStream([e.track]));
     };
     pc.ondatachannel = (e) => {
       if (gen !== this.gen) return;

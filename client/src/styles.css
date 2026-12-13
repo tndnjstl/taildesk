@@ -1323,6 +1323,61 @@ body.softbar-on .toasts {
   font-variant-numeric: tabular-nums;
 }
 
+/* (media) 소리 버튼·볼륨 */
+.tb-btn.dis {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.tb-btn.dis:hover {
+  background: transparent;
+  color: #c6cdda;
+}
+
+.tb-vol,
+.range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 99px;
+  background: #343b4b;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex: none;
+}
+
+.tb-vol {
+  width: 72px;
+  margin: 0 6px 0 0;
+}
+
+.range {
+  width: 140px;
+}
+
+.tb-vol.off {
+  opacity: 0.45;
+}
+
+.tb-vol::-webkit-slider-thumb,
+.range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 0;
+}
+
+.tb-vol::-moz-range-thumb,
+.range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 0;
+}
+
 /* 패널 */
 .panel {
   position: absolute;
