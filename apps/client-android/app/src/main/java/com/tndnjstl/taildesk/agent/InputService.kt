@@ -45,6 +45,8 @@ class InputService : AccessibilityService() {
         /** 이만큼 누르고 있으면 실시간 획 시작 (길게 누르기) */
         private const val LIVE_AFTER_MS = 120L
         private const val SHOT_GAP_MS = 350L
+        /** 우리가 바꾼 입력칸 값을 노드보다 믿는 시간 (WebView 접근성 갱신 지연보다 넉넉히) */
+        private const val MEMO_MS = 1500L
 
         @Volatile
         var instance: InputService? = null
@@ -125,7 +127,10 @@ class InputService : AccessibilityService() {
     }
 
     private fun run(op: JSONObject) {
-        when (op.optString("op")) {
+        val kind = op.optString("op")
+        // 글자·편집 키가 아닌 동작(터치·전역 동작) 뒤에는 앱이 칸을 바꿨을 수 있으니 기억한 값을 버린다
+        if (kind != "text" && kind != "key") memo = null
+        when (kind) {
             "touch" -> {
                 val a = op.optString("a")
                 if (a == "down") screen = DeviceInfo.screen(this)
@@ -386,11 +391,22 @@ class InputService : AccessibilityService() {
     private fun focusedNode(): AccessibilityNodeInfo? =
         findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
 
+    /**
+     * 방금 이 서비스가 바꾼 입력칸 상태. WebView 같은 곳은 접근성 노드의 글자·선택이 수십~수백 ms 늦게 갱신돼서,
+     * 잇단 입력(빠른 타자 뒤 지우기, Ctrl+A → 지우기)이 옛 값을 읽고 앞 입력을 덮어쓴다 (실기기 WebView 에서 확인).
+     * 노드가 아직 우리가 거쳐 온 값(seen) 중 하나를 보이면 잠깐(MEMO_MS) 이 값을 믿는다. 다른 칸이거나 폰에서 직접 고친 값이면 노드를 믿는다.
+     */
+    private class Memo(val node: AccessibilityNodeInfo, val text: String, val a: Int, val b: Int, val at: Long, val seen: Set<String>)
+    private var memo: Memo? = null
+
     private fun ed(): Ed? {
         val n = focusedNode()?.takeIf { it.isEditable } ?: return null
         n.refresh()
         val hint = Build.VERSION.SDK_INT >= 26 && n.isShowingHintText
         val t = if (hint) "" else n.text?.toString().orEmpty()
+        memo?.let { m ->
+            if (SystemClock.uptimeMillis() - m.at < MEMO_MS && m.node == n && t in m.seen) return Ed(n, m.text, m.a, m.b)
+        }
         var a = n.textSelectionStart
         var b = n.textSelectionEnd
         if (a < 0 || b < 0 || a > t.length || b > t.length) {
@@ -400,12 +416,28 @@ class InputService : AccessibilityService() {
         return Ed(n, t, min(a, b), max(a, b))
     }
 
-    private fun setText(n: AccessibilityNodeInfo, text: String, cursor: Int): Boolean {
-        val ok = n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+    /** e 를 읽은 뒤 우리가 text·선택 [a,b] 로 바꿨음을 기억 */
+    private fun remember(e: Ed, text: String, a: Int, b: Int) {
+        val m = memo
+        val now = SystemClock.uptimeMillis()
+        val chain = m != null && now - m.at < MEMO_MS && m.node == e.node
+        val seen = (if (chain) m!!.seen else emptySet()) + e.text + text
+        memo = Memo(e.node, text, a, b, now, if (seen.size > 64) setOf(e.text, text) else seen)
+    }
+
+    private fun setText(e: Ed, text: String, cursor: Int): Boolean {
+        val ok = e.node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         })
-        if (ok) select(n, cursor, cursor)
+        if (ok) {
+            select(e.node, cursor, cursor)
+            remember(e, text, cursor, cursor)
+        }
         return ok
+    }
+
+    private fun selectIn(e: Ed, a: Int, b: Int) {
+        if (select(e.node, a, b)) remember(e, e.text, min(a, b), max(a, b))
     }
 
     private fun select(n: AccessibilityNodeInfo, a: Int, b: Int): Boolean =
@@ -433,7 +465,7 @@ class InputService : AccessibilityService() {
             return
         }
         val nt = e.text.substring(0, e.a) + s + e.text.substring(e.b)
-        if (!setText(e.node, nt, e.a + s.length)) pasteText(e.node, s)
+        if (!setText(e, nt, e.a + s.length)) pasteText(e.node, s)
     }
 
     private fun prevBoundary(t: String, i: Int): Int {
@@ -478,6 +510,7 @@ class InputService : AccessibilityService() {
         val e = ed()
         when (k) {
             "enter" -> {
+                memo = null // 실행(보내기·검색) 뒤 앱이 칸을 비우거나 바꿀 수 있다
                 if (e == null) {
                     focusedNode()?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     return
@@ -493,31 +526,31 @@ class InputService : AccessibilityService() {
             }
             "backspace" -> {
                 e ?: return
-                if (e.a != e.b) setText(e.node, e.text.removeRange(e.a, e.b), e.a)
+                if (e.a != e.b) setText(e, e.text.removeRange(e.a, e.b), e.a)
                 else if (e.a > 0) {
                     val p = prevBoundary(e.text, e.a)
-                    setText(e.node, e.text.removeRange(p, e.a), p)
+                    setText(e, e.text.removeRange(p, e.a), p)
                 }
             }
             "delete" -> {
                 e ?: return
-                if (e.a != e.b) setText(e.node, e.text.removeRange(e.a, e.b), e.a)
-                else if (e.b < e.text.length) setText(e.node, e.text.removeRange(e.b, nextBoundary(e.text, e.b)), e.a)
+                if (e.a != e.b) setText(e, e.text.removeRange(e.a, e.b), e.a)
+                else if (e.b < e.text.length) setText(e, e.text.removeRange(e.b, nextBoundary(e.text, e.b)), e.a)
             }
             "left" -> {
                 e ?: return
-                if (shift) select(e.node, prevBoundary(e.text, e.a), e.b)
+                if (shift) selectIn(e, prevBoundary(e.text, e.a), e.b)
                 else {
                     val p = if (e.a != e.b) e.a else prevBoundary(e.text, e.a)
-                    select(e.node, p, p)
+                    selectIn(e, p, p)
                 }
             }
             "right" -> {
                 e ?: return
-                if (shift) select(e.node, e.a, nextBoundary(e.text, e.b))
+                if (shift) selectIn(e, e.a, nextBoundary(e.text, e.b))
                 else {
                     val p = if (e.a != e.b) e.b else nextBoundary(e.text, e.b)
-                    select(e.node, p, p)
+                    selectIn(e, p, p)
                 }
             }
             "up", "down" -> {
@@ -535,7 +568,7 @@ class InputService : AccessibilityService() {
             }
             "end" -> {
                 e ?: return
-                select(e.node, if (shift) e.a else e.text.length, e.text.length)
+                selectIn(e, if (shift) e.a else e.text.length, e.text.length)
             }
             "pageUp", "pageDown" -> {
                 val n = largestScrollable()
@@ -548,7 +581,7 @@ class InputService : AccessibilityService() {
                 val n = focusedNode() ?: return
                 n.focusSearch(if (shift) View.FOCUS_BACKWARD else View.FOCUS_FORWARD)?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             }
-            "selectAll" -> e?.let { select(it.node, 0, it.text.length) }
+            "selectAll" -> e?.let { selectIn(it, 0, it.text.length) }
             "copy", "cut" -> {
                 val n = e?.node ?: focusedNode() ?: return
                 val copied = if (e != null && !e.node.isPassword && e.a != e.b) e.text.substring(e.a, e.b) else null

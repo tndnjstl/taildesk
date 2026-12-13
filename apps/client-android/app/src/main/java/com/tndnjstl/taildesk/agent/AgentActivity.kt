@@ -3,6 +3,7 @@ package com.tndnjstl.taildesk.agent
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -98,6 +99,13 @@ class AgentActivity : Activity() {
 
     private fun section(title: String) = text(title, 13f, SUB, true).apply { setPadding(0, 0, 0, dp(6)) }
 
+    /** 켜기/끄기 색을 직접 칠한다 — 삼성 One UI 의 기본 스위치는 이 어두운 배경에서 켜짐 상태가 거의 안 보였다 (실기기 확인) */
+    private fun Switch.tinted(): Switch = apply {
+        val st = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+        thumbTintList = ColorStateList(st, intArrayOf(Color.WHITE, Color.parseColor("#C9CED8")))
+        trackTintList = ColorStateList(st, intArrayOf(ACCENT, Color.parseColor("#3A4150")))
+    }
+
     /**
      * 개발용(디버그 빌드만) 서버 주소 바꾸기. 서버는 테일넷·루프백 주소만 받으므로 에뮬레이터에선 adb reverse 를 쓴다:
      * adb reverse tcp:47866 tcp:47865; adb shell am start -n …/.agent.AgentActivity --es server http://127.0.0.1:47866
@@ -142,7 +150,7 @@ class AgentActivity : Activity() {
 
         // 켜기/끄기 + 상태
         val main1 = card()
-        enableSwitch = Switch(this).apply {
+        enableSwitch = Switch(this).tinted().apply {
             text = "원격 허용"
             setTextColor(FG)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
@@ -173,7 +181,7 @@ class AgentActivity : Activity() {
         // 옵션
         val oc = card()
         oc.addView(section("옵션"))
-        autostartSwitch = Switch(this).apply {
+        autostartSwitch = Switch(this).tinted().apply {
             text = "부팅 후 자동 시작"
             setTextColor(FG)
             setOnCheckedChangeListener { _, on -> if (!updating) AgentPrefs.setAutostart(this@AgentActivity, on) }
@@ -186,7 +194,7 @@ class AgentActivity : Activity() {
                 12f, SUB,
             ).apply { setPadding(0, dp(2), 0, dp(10)) },
         )
-        askSwitch = Switch(this).apply {
+        askSwitch = Switch(this).tinted().apply {
             text = "접속하면 화면 공유 허용 창 자동으로 띄우기"
             setTextColor(FG)
             setOnCheckedChangeListener { _, on -> if (!updating) AgentPrefs.setAskProjectionOnConnect(this@AgentActivity, on) }
