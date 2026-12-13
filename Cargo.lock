@@ -2631,7 +2631,15 @@ version = "0.1.0"
 dependencies = [
  "image",
  "openh264",
+ "taildesk-opus-sys",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "taildesk-opus-sys"
+version = "1.5.2"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

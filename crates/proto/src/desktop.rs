@@ -111,6 +111,9 @@ pub enum DesktopCommand {
     /// 받은 파일을 콘솔 사용자 다운로드 폴더에 저장할 경로 요청. 응답 = [`DesktopEvent::DownloadDir`]
     GetDownloadDir { req: u64 },
     Shutdown,
+    /// (media 추가) 원격 소리 캡처·인코딩 켜기/끄기. 소리를 켠 시청자가 한 명이라도 있으면 on.
+    /// on 인 동안 플랫폼은 [`DesktopEvent::Audio`] 를 20ms 마다 보낸다 (무음이면 무음 패킷).
+    SetAudio { on: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,4 +173,33 @@ pub enum DesktopEvent {
     KickRequest { id: String },
     /// 플랫폼 쪽 로그 (윈도우 헬퍼 로그를 서비스 로그로 모으기 위함)
     Log { level: String, msg: String },
+    /// (media 추가) Opus 패킷 하나 (48kHz 스테레오, 보통 20ms = 960 샘플). `SetAudio{on:true}` 동안만.
+    Audio {
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+        /// 캡처 시각 (단조 증가 마이크로초)
+        ts_us: u64,
+        /// 이 패킷의 샘플 수 (채널당, 48kHz 기준)
+        samples: u32,
+    },
+    /// (media 추가) 지금 쓰는 인코더·소리 장치 정보. 바뀔 때마다(인코더 생성·대체 등) 보낸다.
+    MediaInfo(MediaInfo),
+}
+
+/// 플랫폼이 알려 주는 미디어(인코더·소리) 정보. `/api/info` 의 `media` 에도 실린다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInfo {
+    /// 영상 인코더 이름 ("openh264", "VideoToolbox", "NVIDIA H.264 Encoder MFT" …). 아직 모르면 빈 문자열
+    #[serde(default)]
+    pub video_encoder: String,
+    /// 하드웨어 인코더인가
+    #[serde(default)]
+    pub hardware: bool,
+    /// 이 플랫폼이 원격 소리를 보낼 수 있는가
+    #[serde(default)]
+    pub audio: bool,
+    /// 소리 캡처 방식·상태 ("WASAPI 루프백 (스피커 …)", "ScreenCaptureKit", 오류 문구 …)
+    #[serde(default)]
+    pub audio_source: String,
 }

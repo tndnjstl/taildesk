@@ -22,8 +22,14 @@ pub enum AgentControl {
     Sessions { list: Vec<SessionInfo>, self_id: String },
     /// 원격 데스크톱 상태 (로그인 화면, 잠금, 사용자 전환 …)
     State { state: DesktopState },
-    /// 지금 적용된 인코딩 값
-    Quality { max_bitrate: u32, max_fps: u32, scale: f64 },
+    /// 지금 적용된 인코딩 값 (사용자가 고른 상한). auto = 자동 화질(네트워크에 맞춰 비트레이트·fps 조절) 켜짐
+    Quality {
+        max_bitrate: u32,
+        max_fps: u32,
+        scale: f64,
+        #[serde(default)]
+        auto: bool,
+    },
     /// 내 세션의 보기 전용 여부가 바뀜
     ViewOnly { on: bool },
     /// 사용자에게 보여줄 알림. level = "info" | "warn" | "error"
@@ -39,6 +45,10 @@ pub enum AgentControl {
         received: u64,
     },
     Pong { ts: f64 },
+    /// (media 추가) 내 세션의 소리 상태. available = 원격 PC 가 소리를 보낼 수 있음
+    Audio { on: bool, available: bool },
+    /// (media 추가) 지금 인코딩 목표·인코더 (자동 화질이 바꿀 때마다, 최대 초당 1번)
+    Media(crate::MediaStatus),
 }
 
 /// 클라 → 에이전트.
@@ -59,10 +69,15 @@ pub enum ClientControl {
         max_fps: Option<u32>,
         #[serde(default)]
         scale: Option<f64>,
+        /// (media 추가) 자동 화질 켜기/끄기. 없으면(null) 그대로
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto: Option<bool>,
     },
     /// 다른(또는 자기) 세션 끊기
     Kick { id: String },
     /// 내 세션 보기 전용 켜기/끄기
     ViewOnly { on: bool },
     Ping { ts: f64 },
+    /// (media 추가) 내 세션 소리 받기 켜기/끄기 (기본 꺼짐 — 클라가 켠다)
+    Audio { on: bool },
 }

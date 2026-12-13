@@ -1,6 +1,6 @@
 [package]
 name = "taildesk-media"
-description = "TailDesk 공용 화면 처리: BGRA 축소·I420 변환, H.264(openh264) 인코더, PNG/JPEG, 커서 PNG"
+description = "TailDesk 공용 화면·소리 처리: BGRA 축소·I420 변환, H.264(openh264) 인코더·인코더 인터페이스, Opus, PNG/JPEG, 커서 PNG"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 openh264.workspace = true
+taildesk-opus-sys.workspace = true
 image.workspace = true
 thiserror.workspace = true
 

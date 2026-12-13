@@ -118,7 +118,7 @@ mod tests {
     fn json_shapes() {
         let s = serde_json::to_string(&InputEvent::MouseMove { x: 0.5, y: 0.5 }).unwrap();
         assert_eq!(s, r#"{"t":"mm","x":0.5,"y":0.5}"#);
-        let s = serde_json::to_string(&ClientControl::Quality { max_bitrate: Some(1), max_fps: None, scale: None }).unwrap();
+        let s = serde_json::to_string(&ClientControl::Quality { max_bitrate: Some(1), max_fps: None, scale: None, auto: None }).unwrap();
         assert_eq!(s, r#"{"t":"quality","maxBitrate":1,"maxFps":null,"scale":null}"#);
         let c: ClientSignal = serde_json::from_str(r#"{"t":"hello","client":{"name":"x","platform":"web","app":"web"},"viewOnly":true}"#).unwrap();
         assert!(matches!(c, ClientSignal::Hello { view_only: true, .. }));
@@ -131,5 +131,39 @@ mod tests {
         assert_eq!(s, r#"{"t":"sessions","list":[],"selfId":"a"}"#);
         let s = serde_json::to_string(&AgentControl::CursorId { id: "z".into() }).unwrap();
         assert_eq!(s, r#"{"t":"cursorId","id":"z"}"#);
+    }
+
+    /// media 담당 추가분: 소리·자동 화질·인코더 정보 (구버전 메시지와도 호환)
+    #[test]
+    fn media_shapes() {
+        // 구버전 클라의 quality (auto 없음) → auto: None
+        let q: ClientControl = serde_json::from_str(r#"{"t":"quality","maxBitrate":1,"maxFps":30,"scale":1}"#).unwrap();
+        assert!(matches!(q, ClientControl::Quality { auto: None, .. }));
+        let q: ClientControl = serde_json::from_str(r#"{"t":"quality","maxBitrate":null,"maxFps":null,"scale":null,"auto":true}"#).unwrap();
+        assert!(matches!(q, ClientControl::Quality { auto: Some(true), .. }));
+        let a: ClientControl = serde_json::from_str(r#"{"t":"audio","on":true}"#).unwrap();
+        assert_eq!(a, ClientControl::Audio { on: true });
+        let s = serde_json::to_string(&AgentControl::Audio { on: true, available: false }).unwrap();
+        assert_eq!(s, r#"{"t":"audio","on":true,"available":false}"#);
+        // 구버전 에이전트의 quality (auto 없음)
+        let q: AgentControl = serde_json::from_str(r#"{"t":"quality","maxBitrate":8000000,"maxFps":30,"scale":1.0}"#).unwrap();
+        assert!(matches!(q, AgentControl::Quality { auto: false, .. }));
+        let m = MediaStatus { video_encoder: "VideoToolbox".into(), hardware: true, target_bitrate: 5_000_000, target_fps: 60, auto: true, ..Default::default() };
+        let s = serde_json::to_string(&AgentControl::Media(m.clone())).unwrap();
+        assert!(s.starts_with(r#"{"t":"media","videoEncoder":"VideoToolbox","hardware":true,"targetBitrate":5000000"#), "{s}");
+        assert_eq!(serde_json::from_str::<AgentControl>(&s).unwrap(), AgentControl::Media(m));
+        // 구버전 HostInfo (media 없음)
+        let h: HostInfo = serde_json::from_str(r#"{"name":"a","hostname":"b","os":"windows","osVersion":"","version":"0.1.0","protocol":1,"tailscaleIps":[],"dnsName":"","displays":[],"currentDisplay":0,"state":{"desktop":"default","sessionId":1,"user":"","locked":false,"capturing":false},"sessions":[]}"#).unwrap();
+        assert_eq!(h.media, MediaStatus::default());
+        // 파이프: 소리 패킷·인코더 정보·SetAudio
+        for e in [
+            DesktopEvent::Audio { data: vec![0xfc, 1, 2], ts_us: 20_000, samples: 960 },
+            DesktopEvent::MediaInfo(MediaInfo { video_encoder: "openh264".into(), hardware: false, audio: true, audio_source: "WASAPI".into() }),
+        ] {
+            let buf = encode(&e).unwrap();
+            assert_eq!(read_frame::<_, DesktopEvent>(&mut &buf[..]).unwrap(), e);
+        }
+        let c = DesktopCommand::SetAudio { on: true };
+        assert_eq!(read_frame::<_, DesktopCommand>(&mut &encode(&c).unwrap()[..]).unwrap(), c);
     }
 }
