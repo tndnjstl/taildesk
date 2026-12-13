@@ -89,7 +89,12 @@ export function clientInfo(): ClientInfo {
 
 /** 주 입력이 손가락인가 (폰·태블릿). */
 export function isTouchPrimary(): boolean {
-  return matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches;
+  // 폰·태블릿은 터치 화면을 기본으로. S펜 기기(갤럭시 울트라 등)는 펜 때문에 any-pointer:fine 이 참이라
+  // 미디어 쿼리만으로 판정하면 데스크톱 화면이 돼서 키보드·특수키·메뉴가 사라진다.
+  const p = localPlatform();
+  if (p === 'android' || p === 'ios' || native()?.platform === 'android') return true;
+  // 그 밖(터치 노트북 등)은 '주' 포인터가 손가락일 때만
+  return matchMedia('(pointer: coarse)').matches;
 }
 
 /** 지금 페이지가 에이전트/윈도우 앱처럼 같은 출처 /api 를 가질 수 있는 http(s) 출처인가. */
