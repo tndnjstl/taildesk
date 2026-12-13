@@ -29,6 +29,10 @@ export class DesktopMouse {
     st.addEventListener('pointermove', this.onPointer);
     st.addEventListener('pointerup', this.onPointer);
     st.addEventListener('pointercancel', this.onCancel);
+    // pointerup 을 놓친 채 캡처가 풀리면(창 밖에서 뗌 등) 눌린 버튼 떼기 — 정상이면 pointerup 뒤라 보낼 게 없다
+    st.addEventListener('lostpointercapture', (e) => {
+      if (e.pointerType !== 'touch') this.onCancel();
+    });
     st.addEventListener('pointerleave', this.onLeave);
     st.addEventListener('wheel', this.onWheel, { passive: false });
     st.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -82,8 +86,12 @@ export class DesktopMouse {
 
     if (p.inside || this.sent) this.queueMove(p.x, p.y);
 
-    // 버튼 변화 (여러 버튼 동시 누름도 buttons 비트로 정확히 추적)
-    const now = e.buttons;
+    // 버튼 변화. pointerdown/up 의 e.button 이 바뀐 버튼이다 — e.buttons 를 믿으면 안 된다:
+    // WebKit(맥 앱 WKWebView·사파리)은 buttons 를 이벤트가 아니라 '지금 하드웨어 상태'로 채워서, 트랙패드
+    // '탭하여 클릭'(실제로 누르지 않고 down/up 이 거의 동시에 옴)이면 pointerdown 의 buttons 가 자주 0 → 클릭이 사라졌다.
+    // 그래서 down = 그 버튼 누름, up = 그 버튼 뗌, 이동 중엔 버튼이 바뀐 경우(여러 버튼 동시 누름, e.button ≥ 0)만 반영.
+    // 뗌을 놓쳐도 포인터 캡처·pointercancel·lostpointercapture·창 포커스 잃음(releaseAll)이 뗀다.
+    const now = nextButtons(this.sent, e);
     if (now !== this.sent) {
       this.flushMove();
       for (const [bit, b] of BITS) {
@@ -181,6 +189,22 @@ export class DesktopMouse {
     this.wheel.y -= dy;
     this.v.send({ t: 'wh', dx, dy });
   };
+}
+
+/** W3C button 번호 → MouseEvent.buttons 비트 (모르는 버튼은 0) */
+function bitOf(button: number): number {
+  for (const [bit, b] of BITS) if (b === button) return bit;
+  return 0;
+}
+
+/** 이 포인터 이벤트 뒤의 눌린 버튼 비트 (`sent` = 지금까지 원격에 눌렀다고 보낸 비트) */
+export function nextButtons(sent: number, e: { type: string; button: number; buttons: number }): number {
+  const bit = bitOf(e.button);
+  if (e.type === 'pointerdown') return sent | bit;
+  if (e.type === 'pointerup') return sent & ~bit;
+  // pointermove: e.button ≥ 0 이면 여러 버튼 동시 누름 중 하나가 바뀐 것 (그 비트만 buttons 로 판단)
+  if (bit) return e.buttons & bit ? sent | bit : sent & ~bit;
+  return sent;
 }
 
 function round(n: number): number {
