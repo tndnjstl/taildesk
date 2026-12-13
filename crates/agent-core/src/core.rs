@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use taildesk_proto::{
     now_ms, AgentControl, ClientInfo, CursorShape, DesktopCommand, DesktopEvent, DesktopState, DisplayInfo, EncodingParams, HostInfo, InputEvent,
-    SessionInfo, SessionKind, PROTOCOL_VERSION,
+    MediaInfo, MediaStatus, SessionInfo, SessionKind, PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, oneshot};
 use webrtc::api::API;
@@ -21,6 +21,7 @@ use webrtc::rtp::extension::playout_delay_extension::PlayoutDelayExtension;
 use webrtc::rtp::extension::HeaderExtension;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
+use crate::abr::{Abr, Signal, ViewerNet};
 use crate::sysinfo::who;
 use crate::tailscale::{Status, Tailscale, Whois};
 use crate::AgentConfig;
@@ -40,6 +41,10 @@ pub const MAX_VIEWERS: usize = 32;
 const CLIP_ON_CONNECT_MAX: usize = 60 * 1024;
 const MAX_AI: usize = 128;
 const MAX_BLOCKED: usize = 1024;
+/// (media) 자동 화질 + 소프트웨어 인코더(openh264)면 fps 상한 (CPU 보호). 하드웨어 인코더면 사용자 상한 그대로.
+pub const SOFTWARE_AUTO_MAX_FPS: u32 = 30;
+/// (media) 자동 화질 판정 주기
+pub const ABR_TICK: Duration = Duration::from_secs(1);
 
 /// 코어 → 세션 태스크.
 #[derive(Debug)]
@@ -58,6 +63,11 @@ struct Viewer {
     /// WebRTC 연결 완료 → 송출 대상
     connected: bool,
     last_touch: Instant,
+    /// (media) 이 세션 전용 소리 트랙 (소리를 켰을 때만 패킷을 쓴다)
+    audio: Arc<TrackLocalStaticSample>,
+    audio_on: bool,
+    /// (media) RTCP 수신 보고로 본 네트워크 상태
+    net: ViewerNet,
 }
 
 struct AiSession {
@@ -89,6 +99,13 @@ struct State {
     kf_scheduled: bool,
     cursor: Option<Arc<CursorShape>>,
     cpos: Option<(f64, f64, bool)>,
+    /// (media) 자동 화질 켜짐 (enc = 사용자 상한, abr = 실제 목표)
+    auto: bool,
+    abr: Abr,
+    /// (media) 플랫폼이 알려 준 인코더·소리 정보
+    media: MediaInfo,
+    /// (media) 플랫폼 소리 캡처 켜 둔 상태
+    audio_on: bool,
 }
 
 pub struct Core {
@@ -140,6 +157,10 @@ impl Core {
                 kf_scheduled: false,
                 cursor: None,
                 cpos: None,
+                auto: true,
+                abr: Abr::new(EncodingParams::default().bitrate, SOFTWARE_AUTO_MAX_FPS.min(EncodingParams::default().fps)),
+                media: MediaInfo::default(),
+                audio_on: false,
             }),
             pending: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
@@ -193,7 +214,19 @@ impl Core {
             current_display: st.current,
             state: st.desk.clone(),
             sessions: sessions_of(&st),
+            media: media_status_of(&st),
         }
+    }
+
+    /// (media) 인코딩·소리 상태
+    pub fn media_status(&self) -> MediaStatus {
+        media_status_of(&self.lock())
+    }
+
+    /// (media) 지금 적용된 품질 메시지 (사용자 상한 + 자동 여부)
+    pub fn quality(&self) -> AgentControl {
+        let st = self.lock();
+        quality_msg(st.enc, st.auto)
     }
 
     pub fn displays(&self) -> (Vec<DisplayInfo>, u32) {
@@ -201,6 +234,8 @@ impl Core {
         (st.displays.clone(), st.current)
     }
 
+    /// 사용자가 고른 품질 상한 (실제 인코딩 목표는 [`Core::media_status`])
+    #[allow(dead_code)]
     pub fn encoding(&self) -> EncodingParams {
         self.lock().enc
     }
@@ -282,7 +317,10 @@ impl Core {
                 return Err(format!("동시 접속이 너무 많습니다 (최대 {MAX_VIEWERS})"));
             }
             tracing::info!("세션 시작: {} {} [{}] {}", info.id, who(&info.device, &info.user), info.addr, info.client.app);
-            st.viewers.insert(info.id.clone(), Viewer { info, tx, connected: false, last_touch: Instant::now() });
+            st.viewers.insert(
+                info.id.clone(),
+                Viewer { info, tx, connected: false, last_touch: Instant::now(), audio: crate::rtc::audio_track(), audio_on: false, net: ViewerNet::default() },
+            );
         }
         self.notify_sessions();
         Ok(())
@@ -304,6 +342,7 @@ impl Core {
         if let Some(v) = removed {
             tracing::info!("세션 종료: {} {}", id, who(&v.info.device, &v.info.user));
             self.update_streaming();
+            self.update_audio();
             self.notify_sessions();
         }
     }
@@ -322,8 +361,103 @@ impl Core {
         };
         if changed {
             self.update_streaming();
+            self.update_audio();
             self.request_keyframe();
         }
+    }
+
+    // ───────────── (media) 소리 ─────────────
+
+    /// 세션의 소리 트랙 (PeerConnection 에 붙일 것)
+    pub fn viewer_audio_track(&self, id: &str) -> Option<Arc<TrackLocalStaticSample>> {
+        self.lock().viewers.get(id).map(|v| v.audio.clone())
+    }
+
+    /// 세션 소리 켜기/끄기 → 돌려주는 값: (적용된 on, 원격 PC 가 소리를 보낼 수 있는가)
+    pub fn set_audio(&self, id: &str, on: bool) -> (bool, bool) {
+        let r = {
+            let mut st = self.lock();
+            let avail = st.media.audio;
+            match st.viewers.get_mut(id) {
+                Some(v) => {
+                    if v.audio_on != on {
+                        tracing::info!("세션 {id}: 소리 {}", if on { "켬" } else { "끔" });
+                    }
+                    v.audio_on = on;
+                    (on, avail)
+                }
+                None => (false, avail),
+            }
+        };
+        self.update_audio();
+        r
+    }
+
+    /// 소리를 켠(연결된) 시청자가 있으면 플랫폼 소리 캡처 켜기, 없으면 끄기
+    fn update_audio(&self) {
+        let changed = {
+            let mut st = self.lock();
+            let want = st.viewers.values().any(|v| v.connected && v.audio_on);
+            if want != st.audio_on {
+                st.audio_on = want;
+                tracing::info!("소리 캡처 {}", if want { "시작" } else { "중지" });
+                self.send(DesktopCommand::SetAudio { on: want });
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.broadcast_media();
+        }
+    }
+
+    // ───────────── (media) 자동 화질 ─────────────
+
+    /// RTCP 수신 보고(영상 SSRC 블록) 반영
+    pub fn report_rtcp(&self, id: &str, block: &webrtc::rtcp::reception_report::ReceptionReport) {
+        let ntp = crate::abr::ntp_mid32(std::time::SystemTime::now());
+        let mut st = self.lock();
+        if let Some(v) = st.viewers.get_mut(id) {
+            let r = v.net.on_report(block, Instant::now(), ntp);
+            tracing::trace!("세션 {id}: RR 손실 {:.1}% (패킷 {:?}) 지터 {:.1}ms RTT {:?}", r.loss * 100.0, r.expected, r.jitter_ms, r.rtt_ms);
+        }
+    }
+
+    /// 1초마다: 가장 나쁜 시청자 기준으로 목표 비트레이트·fps 조절, 바뀌면 플랫폼·시청자에 알림
+    pub fn abr_tick(&self) {
+        let now = Instant::now();
+        let change = {
+            let mut st = self.lock();
+            let signal = st.viewers.values().filter(|v| v.connected).filter_map(|v| v.net.signal(now)).reduce(Signal::worst);
+            let (cap, cap_fps) = (st.enc.bitrate, cap_fps(&st));
+            if st.auto {
+                st.abr.update(now, cap, cap_fps, signal).then(|| (effective(&st), signal))
+            } else {
+                st.abr.last_signal = signal;
+                None
+            }
+        };
+        if let Some((p, sig)) = change {
+            let s = sig.unwrap_or_default();
+            tracing::info!(
+                "자동 화질: 목표 {} kbps · {} fps (손실 {:.1}% · RTT {:.0}ms · 대기 {:.0}ms · 지터 {:.0}ms)",
+                p.bitrate / 1000,
+                p.fps,
+                s.raw_loss * 100.0,
+                s.rtt_ms,
+                s.queue_ms,
+                s.jitter_ms
+            );
+            self.send(DesktopCommand::SetEncoding(p));
+            self.broadcast_media();
+        }
+    }
+
+    /// 모든 시청자에 media 상태
+    pub fn broadcast_media(&self) {
+        let m = self.media_status();
+        self.broadcast(AgentControl::Media(m));
     }
 
     /// 송출 대상 수에 따라 StartStream/StopStream.
@@ -553,9 +687,13 @@ impl Core {
     }
 
     /// 품질 (None 은 그대로). 적용된 값을 모든 시청자에 알린다.
-    pub fn set_quality(&self, bitrate: Option<u32>, fps: Option<u32>, scale: Option<f64>) {
-        let enc = {
+    /// (media) auto = 자동 화질 켜기/끄기. 상한이 바뀌면 자동 화질 목표도 상한에서 다시 시작한다.
+    pub fn set_quality(&self, bitrate: Option<u32>, fps: Option<u32>, scale: Option<f64>, auto: Option<bool>) {
+        let (enc, eff, auto) = {
             let mut st = self.lock();
+            if let Some(a) = auto {
+                st.auto = a;
+            }
             if let Some(b) = bitrate {
                 st.enc.bitrate = b.clamp(100_000, 100_000_000);
             }
@@ -567,10 +705,14 @@ impl Core {
                     st.enc.scale = s.clamp(0.25, 1.0);
                 }
             }
-            st.enc
+            let (cap, cap_fps) = (st.enc.bitrate, cap_fps(&st));
+            st.abr.reset(cap, cap_fps);
+            (st.enc, effective(&st), st.auto)
         };
-        self.send(DesktopCommand::SetEncoding(enc));
-        self.broadcast(quality_msg(enc));
+        tracing::info!("품질: 상한 {} kbps · {} fps · 배율 {} · 자동 {}", enc.bitrate / 1000, enc.fps, enc.scale, if auto { "켬" } else { "끔" });
+        self.send(DesktopCommand::SetEncoding(eff));
+        self.broadcast(quality_msg(enc, auto));
+        self.broadcast_media();
     }
 
     // ───────────── 플랫폼 요청/응답 ─────────────
@@ -607,7 +749,7 @@ impl Core {
     fn on_ready(&self) {
         let mut st = self.lock();
         tracing::info!("데스크톱 준비됨 → 상태 재전송");
-        self.send(DesktopCommand::SetEncoding(st.enc));
+        self.send(DesktopCommand::SetEncoding(effective(&st)));
         self.send(DesktopCommand::SetDisplay { id: st.current });
         self.send(DesktopCommand::Banner { sessions: sessions_of(&st) });
         if st.streaming {
@@ -615,13 +757,44 @@ impl Core {
             st.kf_last = Some(Instant::now());
             self.send(DesktopCommand::KeyFrame);
         }
+        if st.audio_on {
+            self.send(DesktopCommand::SetAudio { on: true });
+        }
     }
 
-    fn handle_event(self: &Arc<Self>, ev: DesktopEvent, video: &mut VideoClock) -> Option<Sample> {
+    fn handle_event(self: &Arc<Self>, ev: DesktopEvent, video: &mut VideoClock) -> Option<Out> {
         match ev {
             DesktopEvent::Ready => self.on_ready(),
             DesktopEvent::Frame { data, keyframe: _, ts_us, width: _, height: _ } => {
-                return Some(Sample { data: Bytes::from(data), duration: video.duration(ts_us), ..Default::default() });
+                return Some(Out::Video(Sample { data: Bytes::from(data), duration: video.duration(ts_us), ..Default::default() }));
+            }
+            DesktopEvent::Audio { data, ts_us: _, samples } => {
+                let tracks: Vec<_> = self.lock().viewers.values().filter(|v| v.connected && v.audio_on).map(|v| v.audio.clone()).collect();
+                if tracks.is_empty() {
+                    return None;
+                }
+                let duration = Duration::from_micros(samples.max(1) as u64 * 1_000_000 / 48_000);
+                return Some(Out::Audio(Sample { data: Bytes::from(data), duration, ..Default::default() }, tracks));
+            }
+            DesktopEvent::MediaInfo(info) => {
+                let changed = {
+                    let mut st = self.lock();
+                    if st.media != info {
+                        tracing::info!(
+                            "인코더: {}{} / 소리: {}",
+                            if info.video_encoder.is_empty() { "?" } else { &info.video_encoder },
+                            if info.hardware { " (하드웨어)" } else { "" },
+                            if info.audio { info.audio_source.as_str() } else { "없음" }
+                        );
+                        st.media = info;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    self.broadcast_media();
+                }
             }
             DesktopEvent::Cursor(shape) => {
                 let shape = Arc::new(shape);
@@ -669,8 +842,50 @@ impl Core {
     }
 }
 
-pub fn quality_msg(enc: EncodingParams) -> AgentControl {
-    AgentControl::Quality { max_bitrate: enc.bitrate, max_fps: enc.fps, scale: enc.scale }
+pub fn quality_msg(enc: EncodingParams, auto: bool) -> AgentControl {
+    AgentControl::Quality { max_bitrate: enc.bitrate, max_fps: enc.fps, scale: enc.scale, auto }
+}
+
+/// (media) 이벤트 루프가 트랙에 쓸 것
+pub enum Out {
+    Video(Sample),
+    /// 소리 패킷 + 소리를 켠 세션들의 트랙
+    Audio(Sample, Vec<Arc<TrackLocalStaticSample>>),
+}
+
+/// (media) 자동 화질의 fps 상한: 자동 + 소프트웨어 인코더면 30fps 로 묶는다 (CPU 보호)
+fn cap_fps(st: &State) -> u32 {
+    if st.auto && !st.media.hardware {
+        st.enc.fps.min(SOFTWARE_AUTO_MAX_FPS)
+    } else {
+        st.enc.fps
+    }
+}
+
+/// (media) 플랫폼에 보낼 실제 인코딩 값
+fn effective(st: &State) -> EncodingParams {
+    if st.auto {
+        EncodingParams { bitrate: st.abr.target, fps: st.abr.fps, scale: st.enc.scale }
+    } else {
+        st.enc
+    }
+}
+
+fn media_status_of(st: &State) -> MediaStatus {
+    let e = effective(st);
+    let s = st.abr.last_signal.unwrap_or_default();
+    MediaStatus {
+        video_encoder: st.media.video_encoder.clone(),
+        hardware: st.media.hardware,
+        target_bitrate: e.bitrate,
+        target_fps: e.fps,
+        auto: st.auto,
+        loss: (s.raw_loss * 1000.0).round() / 1000.0,
+        rtt_ms: s.rtt_ms.round() as u32,
+        audio: st.media.audio,
+        audio_on: st.audio_on,
+        audio_source: st.media.audio_source.clone(),
+    }
 }
 
 fn sessions_of(st: &State) -> Vec<SessionInfo> {
@@ -706,6 +921,8 @@ pub async fn event_loop(core: Arc<Core>, mut events: mpsc::UnboundedReceiver<Des
     let mut cpos_dirty: Option<(f64, f64, bool)> = None;
     let mut janitor = tokio::time::interval(Duration::from_secs(5));
     janitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut abr = tokio::time::interval(ABR_TICK);
+    abr.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let playout = || [HeaderExtension::PlayoutDelay(PlayoutDelayExtension { min_delay: 0, max_delay: 0 })];
     loop {
         let flush_at = cpos_last + CPOS_MIN_GAP;
@@ -723,10 +940,20 @@ pub async fn event_loop(core: Arc<Core>, mut events: mpsc::UnboundedReceiver<Des
                     }
                     continue;
                 }
-                if let Some(sample) = core.handle_event(ev, &mut clock) {
-                    if let Err(e) = core.video.write_sample_with_extensions(&sample, &playout()).await {
-                        tracing::trace!("영상 쓰기 일부 실패: {e}");
+                match core.handle_event(ev, &mut clock) {
+                    Some(Out::Video(sample)) => {
+                        if let Err(e) = core.video.write_sample_with_extensions(&sample, &playout()).await {
+                            tracing::trace!("영상 쓰기 일부 실패: {e}");
+                        }
                     }
+                    Some(Out::Audio(sample, tracks)) => {
+                        for t in tracks {
+                            if let Err(e) = t.write_sample(&sample).await {
+                                tracing::trace!("소리 쓰기 실패: {e}");
+                            }
+                        }
+                    }
+                    None => {}
                 }
             }
             _ = tokio::time::sleep_until(flush_at.into()), if cpos_dirty.is_some() => {
@@ -736,6 +963,7 @@ pub async fn event_loop(core: Arc<Core>, mut events: mpsc::UnboundedReceiver<Des
                 }
             }
             _ = janitor.tick() => core.janitor(),
+            _ = abr.tick() => core.abr_tick(),
         }
     }
 }

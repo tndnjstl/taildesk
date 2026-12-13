@@ -7,6 +7,8 @@
 //! - WebSocket 시그널링 → WebRTC(H.264 sendonly + input/control/file 데이터채널)
 //! - 인코딩된 프레임 하나를 모든 시청자에게 팬아웃, 새 시청자/PLI 때 키프레임 요청
 //! - 세션 목록·끊기·보기전용, 원격 PC 배너 갱신
+//! - (media) 원격 소리: 세션별 Opus 트랙(소리를 켠 세션에만), 소리를 켠 시청자가 있을 때만 `SetAudio{on:true}`
+//! - (media) 자동 화질: 시청자 RTCP 수신 보고(손실·지터·RTT) → 가장 나쁜 시청자 기준으로 공통 비트레이트·fps 조절 ([`abr`])
 //! - AI/CLI 용 HTTP API (screenshot/input/clipboard)
 //! - 내장 웹 클라이언트(`client/dist`) 제공
 //!
@@ -31,6 +33,7 @@ pub const LOG_FILTER: &str = "info,webrtc=error,webrtc_ice=error,webrtc_sctp=err
 use taildesk_proto::{DesktopCommand, DesktopEvent};
 use tokio::sync::mpsc;
 
+pub mod abr;
 mod actions;
 mod api;
 mod core;

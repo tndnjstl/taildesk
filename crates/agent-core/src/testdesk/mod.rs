@@ -6,6 +6,7 @@
 //! - 커서 모양 2개(화살표·십자)를 3초마다 바꾸고, 위치는 입력을 따라가거나 원을 그린다
 //! - 입력은 tracing 로그 + 그림에 반영, 클립보드는 메모리, 스크린샷 PNG/JPEG,
 //!   배너는 로그, 다운로드 폴더는 `임시폴더/taildesk-test-downloads`
+//! - (media) 소리: `SetAudio{on:true}` 동안 440Hz 사인파(-10 dBFS)를 Opus 로 20ms 마다 보낸다
 //!
 //! 시험 코드는 [`spawn_with_probe`] 의 [`Probe`] 로 받은 입력·명령을 확인할 수 있다.
 
@@ -15,9 +16,11 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use taildesk_media::audio::{sine, AudioPacer, DEFAULT_BITRATE, FRAME, FRAME_SAMPLES};
 use taildesk_media::{cursor_png, encode_image, EncoderSettings, H264Encoder, ImageKind};
 use taildesk_proto::{
-    CursorShape, DesktopCommand, DesktopEvent, DesktopState, DisplayInfo, EncodingParams, ImageFormat, InputEvent, Screenshot, SessionInfo,
+    CursorShape, DesktopCommand, DesktopEvent, DesktopState, DisplayInfo, EncodingParams, ImageFormat, InputEvent, MediaInfo, Screenshot,
+    SessionInfo,
 };
 use tokio::sync::mpsc;
 
@@ -43,6 +46,11 @@ pub struct Stats {
     pub clipboard: String,
     pub screenshots: u64,
     pub shutdown: bool,
+    /// (media) 소리 송출 중
+    pub audio_on: bool,
+    pub audio_packets: u64,
+    /// (media) 받은 SetEncoding 횟수 (자동 화질 확인용)
+    pub encoding_updates: u64,
 }
 
 /// 가짜 데스크톱 상태 엿보기
@@ -111,6 +119,10 @@ struct TestDesk {
     cursors: Vec<CursorShape>,
     cursor_idx: usize,
     cursor_switched: Instant,
+    /// (media) 소리
+    audio: Option<AudioPacer>,
+    audio_on: bool,
+    audio_phase: u64,
 }
 
 fn shape(c: (Vec<u8>, usize, usize, u32, u32)) -> CursorShape {
@@ -179,6 +191,9 @@ impl TestDesk {
             cursors: vec![shape(arrow_cursor()), shape(cross_cursor())],
             cursor_idx: 0,
             cursor_switched: Instant::now(),
+            audio: None,
+            audio_on: false,
+            audio_phase: 0,
         }
     }
 
@@ -202,11 +217,16 @@ impl TestDesk {
         self.emit(self.displays_event());
         self.emit(self.state_event());
         self.emit(DesktopEvent::Cursor(self.cursors[0].clone()));
+        self.emit(DesktopEvent::MediaInfo(MediaInfo { video_encoder: "openh264".into(), hardware: false, audio: true, audio_source: "testdesk 사인파 440Hz".into() }));
         let mut next_frame = Instant::now();
         let mut next_cursor = Instant::now();
+        let mut next_audio = Instant::now();
         loop {
             // 송출 중이 아니면 명령이 올 때까지 잠만 잔다 (유휴 CPU ≈ 0)
-            let wake = if self.streaming { next_frame.min(next_cursor) } else { Instant::now() + Duration::from_secs(3600) };
+            let mut wake = if self.streaming { next_frame.min(next_cursor) } else { Instant::now() + Duration::from_secs(3600) };
+            if self.audio_on {
+                wake = wake.min(next_audio);
+            }
             tokio::select! {
                 c = self.rx.recv() => {
                     let Some(c) = c else { break };
@@ -218,9 +238,17 @@ impl TestDesk {
                         next_frame = Instant::now();
                         next_cursor = Instant::now();
                     }
+                    next_audio = next_audio.max(Instant::now() - FRAME);
                 }
                 _ = tokio::time::sleep_until(wake.into()) => {
                     let now = Instant::now();
+                    if self.audio_on && now >= next_audio {
+                        self.audio_tick(now);
+                        next_audio += FRAME;
+                        if next_audio < now {
+                            next_audio = now + FRAME;
+                        }
+                    }
                     if now >= next_cursor {
                         if !self.cursor_tick() {
                             break;
@@ -285,7 +313,10 @@ impl TestDesk {
                 tracing::info!(target: "testdesk", "인코딩 {} bps, {} fps, 배율 {}", p.bitrate, p.fps, p.scale);
                 self.params = p;
                 self.enc.set_settings(EncoderSettings { bitrate: p.bitrate, fps: p.fps });
-                self.probe.with(|s| s.encoding = Some(p));
+                self.probe.with(|s| {
+                    s.encoding = Some(p);
+                    s.encoding_updates += 1;
+                });
             }
             DesktopCommand::Input { display, event } => self.input(display, event),
             DesktopCommand::Screenshot { req, display, scale, format, quality } => {
@@ -319,8 +350,40 @@ impl TestDesk {
                 self.probe.with(|s| s.shutdown = true);
                 return false;
             }
+            DesktopCommand::SetAudio { on } => {
+                tracing::info!(target: "testdesk", "소리 {}", if on { "켬" } else { "끔" });
+                self.audio_on = on;
+                if on {
+                    if self.audio.is_none() {
+                        self.audio = AudioPacer::new(DEFAULT_BITRATE).map_err(|e| tracing::warn!(target: "testdesk", "Opus 인코더 실패: {e}")).ok();
+                    }
+                    if let Some(p) = self.audio.as_mut() {
+                        p.reset();
+                    }
+                } else {
+                    self.audio = None;
+                }
+                self.probe.with(|s| s.audio_on = on);
+            }
         }
         true
+    }
+
+    /// (media) 20ms 분량 사인파 → Opus
+    fn audio_tick(&mut self, now: Instant) {
+        let Some(p) = self.audio.as_mut() else { return };
+        let pcm = sine(440.0, 0.316, FRAME_SAMPLES, &mut self.audio_phase);
+        p.push_interleaved(&pcm, 2, now);
+        match p.drain(now) {
+            Ok(pkts) => {
+                let n = pkts.len() as u64;
+                for k in pkts {
+                    let _ = self.tx.send(DesktopEvent::Audio { data: k.data, ts_us: self.started.elapsed().as_micros() as u64, samples: k.samples });
+                }
+                self.probe.with(|s| s.audio_packets += n);
+            }
+            Err(e) => tracing::warn!(target: "testdesk", "Opus 인코딩 실패: {e}"),
+        }
     }
 
     fn input(&mut self, display: u32, ev: InputEvent) {

@@ -1,11 +1,11 @@
-//! WebRTC 공통 설정: MediaEngine(H.264 고정 PT), SettingEngine(테일넷 후보만, mDNS 끔), 영상 트랙.
+//! WebRTC 공통 설정: MediaEngine(H.264·Opus 고정 PT), SettingEngine(테일넷 후보만, mDNS 끔), 영상·소리 트랙.
 
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use webrtc::api::interceptor_registry::{configure_nack, configure_rtcp_reports};
-use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264};
+use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::{APIBuilder, API};
 use webrtc::ice::mdns::MulticastDnsMode;
@@ -21,6 +21,9 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 pub const H264_FMTP: &str = "packetization-mode=1;profile-level-id=42e01f;level-asymmetry-allowed=1";
 /// 고정 페이로드 타입 (에이전트가 offer 하므로 클라가 그대로 따른다)
 pub const H264_PT: u8 = 102;
+/// (media 추가) 원격 소리: Opus 48kHz 스테레오. 페이로드 타입은 브라우저 관례대로 111.
+pub const OPUS_PT: u8 = 111;
+pub const OPUS_FMTP: &str = "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1";
 /// 지연 최소화: 브라우저가 받은 프레임을 바로 그리게 한다 (크롬 원격 데스크톱과 같은 방식)
 pub const PLAYOUT_DELAY_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
 
@@ -38,10 +41,15 @@ pub fn h264_capability() -> RTCRtpCodecCapability {
     }
 }
 
-/// H.264 만 등록한 MediaEngine (에이전트·시험 클라이언트 공통).
+pub fn opus_capability() -> RTCRtpCodecCapability {
+    RTCRtpCodecCapability { mime_type: MIME_TYPE_OPUS.to_owned(), clock_rate: 48_000, channels: 2, sdp_fmtp_line: OPUS_FMTP.to_owned(), rtcp_feedback: vec![] }
+}
+
+/// H.264 + Opus 를 등록한 MediaEngine (에이전트·시험 클라이언트 공통).
 pub fn media_engine() -> anyhow::Result<MediaEngine> {
     let mut m = MediaEngine::default();
     m.register_codec(RTCRtpCodecParameters { capability: h264_capability(), payload_type: H264_PT, ..Default::default() }, RTPCodecType::Video)?;
+    m.register_codec(RTCRtpCodecParameters { capability: opus_capability(), payload_type: OPUS_PT, ..Default::default() }, RTPCodecType::Audio)?;
     m.register_header_extension(RTCRtpHeaderExtensionCapability { uri: PLAYOUT_DELAY_URI.to_owned() }, RTPCodecType::Video, None)?;
     Ok(m)
 }
@@ -71,6 +79,11 @@ pub fn build_api(allow_any_ip: bool) -> anyhow::Result<API> {
 /// 모든 PeerConnection 이 공유하는 영상 트랙 (인코딩 1회 → 팬아웃).
 pub fn video_track() -> Arc<TrackLocalStaticSample> {
     Arc::new(TrackLocalStaticSample::new(h264_capability(), "screen".to_owned(), "taildesk".to_owned()))
+}
+
+/// (media 추가) 세션마다 따로 두는 소리 트랙 — 소리를 켠 세션에만 패킷을 쓴다.
+pub fn audio_track() -> Arc<TrackLocalStaticSample> {
+    Arc::new(TrackLocalStaticSample::new(opus_capability(), "audio".to_owned(), "taildesk".to_owned()))
 }
 
 /// PeerConnection 안전하게 닫기.
