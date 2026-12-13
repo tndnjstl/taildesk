@@ -1632,3 +1632,130 @@ body.softbar-on .toasts {
     height: 36px;
   }
 }
+
+/* ── TailDesk 서버: 상태 줄·접속 기록 ─────────────────────── */
+
+.dash-server {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--dim);
+  font-size: 12.5px;
+  margin: -10px 2px 16px;
+}
+
+.dash-server::before {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dim);
+}
+
+.dash-server.ok::before {
+  background: var(--ok);
+}
+
+.dash-server.bad::before {
+  background: var(--warn);
+}
+
+.badge.srv {
+  background: rgba(53, 199, 125, 0.12);
+  color: var(--ok);
+}
+
+.badge.live {
+  background: rgba(53, 199, 125, 0.16);
+  color: var(--ok);
+}
+
+.set-row .input {
+  width: min(230px, 45vw);
+  height: 34px;
+}
+
+.history {
+  min-height: 200px;
+}
+
+.hist-bar {
+  position: sticky;
+  top: 46px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0 10px;
+  background: var(--card);
+}
+
+.hist-info {
+  flex: 1;
+  min-width: 0;
+  color: var(--dim);
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hist-day {
+  margin: 12px 0 4px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.hist-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 4px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.hist-day + .hist-row {
+  border-top: 0;
+}
+
+.hist-row.live .sess-ic {
+  color: var(--ok);
+}
+
+.hist-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.hist-who {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.hist-arrow {
+  margin: 0 6px;
+  color: var(--dim);
+  font-weight: 400;
+}
+
+.hist-sub {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.hist-empty {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 40px 10px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.hist-empty .ic {
+  width: 28px;
+  height: 28px;
+}
