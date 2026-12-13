@@ -9,9 +9,10 @@
 //! | `{"ev":"kick","id":"s-…"\|"*"}` | `KickRequest` (알림의 [끊기]. `*` = 모두) |
 //! | `{"ev":"log","level":"warn","msg":"…"}` | `Log` |
 //! | `{"ev":"chatReply","text":"…"}` | `ChatReply` (채팅 알림에서 답장) |
+//! | `{"ev":"media","videoEncoder":"c2.exynos.h264.encoder","hardware":true}` | `MediaInfo` (고른 인코더, `/api/info` 의 `media`) |
 
 use serde::Deserialize;
-use taildesk_proto::{DesktopEvent, DesktopState, DisplayInfo};
+use taildesk_proto::{DesktopEvent, DesktopState, DisplayInfo, MediaInfo};
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "ev", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -43,6 +44,11 @@ pub enum KotlinEvent {
     ChatReply {
         text: String,
     },
+    Media {
+        video_encoder: String,
+        #[serde(default)]
+        hardware: bool,
+    },
 }
 
 impl KotlinEvent {
@@ -60,6 +66,12 @@ impl KotlinEvent {
             KotlinEvent::Kick { id } => DesktopEvent::KickRequest { id },
             KotlinEvent::Log { level, msg } => DesktopEvent::Log { level: if level.is_empty() { "info".into() } else { level }, msg },
             KotlinEvent::ChatReply { text } => DesktopEvent::ChatReply { text },
+            KotlinEvent::Media { video_encoder, hardware } => DesktopEvent::MediaInfo(MediaInfo {
+                video_encoder,
+                hardware,
+                audio: false,
+                audio_source: "안드로이드 폰은 원격 소리를 보내지 않음".into(),
+            }),
         }
     }
 }
@@ -98,6 +110,13 @@ mod tests {
             KotlinEvent::parse(r#"{"ev":"clipboardReply","req":6}"#).unwrap().into_desktop(),
             DesktopEvent::ClipboardReply { req: 6, text: None }
         );
+        match KotlinEvent::parse(r#"{"ev":"media","videoEncoder":"c2.exynos.h264.encoder","hardware":true}"#).unwrap().into_desktop() {
+            DesktopEvent::MediaInfo(m) => {
+                assert_eq!(m.video_encoder, "c2.exynos.h264.encoder");
+                assert!(m.hardware && !m.audio);
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(KotlinEvent::parse(r#"{"ev":"kick","id":"s-1"}"#).unwrap().into_desktop(), DesktopEvent::KickRequest { id: "s-1".into() });
         assert_eq!(
             KotlinEvent::parse(r#"{"ev":"log","msg":"안녕"}"#).unwrap().into_desktop(),

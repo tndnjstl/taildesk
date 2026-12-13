@@ -25,6 +25,7 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+import org.json.JSONObject
 
 /**
  * 화면 → H.264 (하드웨어 MediaCodec, Surface 입력) → [NativeAgent.nativePushFrame].
@@ -280,6 +281,13 @@ class ScreenCapture(
             }
         }
 
+    /** 고른 인코더를 코어에 알림 → 접속한 쪽 통계·`/api/info` 의 media */
+    private fun reportEncoder(info: MediaCodecInfo) {
+        val hw = if (Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated
+        else !info.name.startsWith("OMX.google.") && !info.name.startsWith("c2.android.")
+        NativeAgent.event(JSONObject().put("ev", "media").put("videoEncoder", "MediaCodec ${info.name}").put("hardware", hw))
+    }
+
     private fun encoders(): List<MediaCodecInfo> {
         val all = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
             info.isEncoder && info.supportedTypes.any { it.equals(MIME, ignoreCase = true) }
@@ -307,6 +315,7 @@ class ScreenCapture(
                         encW = w
                         encH = h
                         Log.i(TAG, "인코더 ${info.name} ${w}x$h ${bitrate / 1000}kbps ${fps}fps (${arrayOf("최소", "헤더 반복 없이", "전체")[tier]} 설정)")
+                        reportEncoder(info)
                         return c
                     } catch (e: Exception) {
                         Log.w(TAG, "인코더 ${info.name} ${w}x$h 실패: $e")
