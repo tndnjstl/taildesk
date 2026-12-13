@@ -50,6 +50,8 @@ pub enum SessionMsg {
     Cursor(Arc<CursorShape>),
     /// 세션 끊기 (사유)
     Kick(String),
+    /// 에이전트 재시작으로 끊기 (kicked 가 아니라 클라가 저절로 다시 붙게)
+    Restart,
 }
 
 struct Viewer {
@@ -103,6 +105,8 @@ pub struct Core {
     pending: Mutex<HashMap<u64, oneshot::Sender<DesktopEvent>>>,
     next_req: AtomicU64,
     closing: AtomicBool,
+    /// 채팅·원격 동작·클립보드 이미지 상태 (crate::features)
+    pub(crate) feat: crate::features::FeatState,
 }
 
 /// 세션 id 에 쓸 짧은 무작위 문자열
@@ -147,6 +151,7 @@ impl Core {
             pending: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
             closing: AtomicBool::new(false),
+            feat: Default::default(),
         }))
     }
 
@@ -311,6 +316,7 @@ impl Core {
             tracing::info!("세션 종료: {} {}", id, who(&v.info.device, &v.info.user));
             self.update_streaming();
             self.notify_sessions();
+            self.feat_after_viewer_removed();
         }
     }
 
@@ -457,9 +463,10 @@ impl Core {
     /// 모든 시청자 끊기 (종료 시).
     pub fn close_all(&self, reason: &str) {
         self.closing.store(true, Ordering::SeqCst);
+        let restart = self.feat.restarting.load(Ordering::SeqCst);
         let st = self.lock();
         for v in st.viewers.values() {
-            let _ = v.tx.send(SessionMsg::Kick(reason.to_string()));
+            let _ = v.tx.send(if restart { SessionMsg::Restart } else { SessionMsg::Kick(reason.to_string()) });
         }
     }
 
@@ -621,6 +628,8 @@ impl Core {
             st.kf_last = Some(Instant::now());
             self.send(DesktopCommand::KeyFrame);
         }
+        drop(st);
+        self.feat_on_ready();
     }
 
     fn handle_event(self: &Arc<Self>, ev: DesktopEvent, video: &mut VideoClock) -> Option<Sample> {
@@ -654,10 +663,19 @@ impl Core {
                 self.lock().desk = s.clone();
                 self.broadcast(AgentControl::State { state: s });
             }
-            DesktopEvent::Clipboard { text } => self.broadcast(AgentControl::Clip { text }),
+            DesktopEvent::Clipboard { text } => {
+                self.clear_clip_image();
+                self.broadcast(AgentControl::Clip { text })
+            }
             ev @ DesktopEvent::ClipboardReply { req, .. } => self.resolve(req, ev),
             ev @ DesktopEvent::Screenshot { req, .. } => self.resolve(req, ev),
             ev @ DesktopEvent::DownloadDir { req, .. } => self.resolve(req, ev),
+            ev @ DesktopEvent::UserDirs { req, .. } => self.resolve(req, ev),
+            ev @ DesktopEvent::TrashDone { req, .. } => self.resolve(req, ev),
+            ev @ DesktopEvent::ActionResult { req, .. } => self.resolve(req, ev),
+            DesktopEvent::ChatReply { text } => self.chat_from_local(&text),
+            DesktopEvent::InputBlocked { on, reason } => self.on_input_blocked(on, &reason),
+            DesktopEvent::ClipboardImage { png, width, height } => self.on_clip_image(png, width, height),
             DesktopEvent::KickRequest { id } => {
                 if !self.kick(&id, "원격 PC 화면에서 연결을 끊었습니다") {
                     tracing::warn!("배너 끊기: 세션 {id} 없음");

@@ -186,7 +186,7 @@ async fn clipboard_on_connect_and_64k_file_chunks() {
 
     let name = format!("e2e-64k-{}.bin", std::process::id());
     let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
-    let send = testclient::SendFile { name: name.clone(), data: data.clone(), chunk: 65536 };
+    let send = testclient::SendFile { name: name.clone(), data: data.clone(), chunk: 65536, dir: None };
     let r = testclient::run(Options { send_file: Some(send), input_test: true, ..opts(&agent.ws(), "F", 5.0) }).await.unwrap();
     println!("[F] 프레임 {} 깨짐 {} control {:?}", r.frames, r.broken_frames, r.control_counts);
     assert!(r.ok(), "{:?}", r.errors);

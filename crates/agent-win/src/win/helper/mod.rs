@@ -3,11 +3,13 @@
 //! 스레드:
 //! - capture : 입력 데스크톱 추적, DXGI/GDI 캡처, 커서, 상태·화면 목록 (+ encoder 스레드)
 //! - input   : SendInput (입력 데스크톱 추적)
-//! - ui      : 배너 창 + 클립보드 (winsta0\default)
+//! - ui      : 배너·채팅 창 + 클립보드(텍스트·이미지) (winsta0\default)
 //!
 //! 명령은 [`Backend::handle`] 로 들어오고, 이벤트는 [`EventTx`] 로 나간다.
 
 pub mod capture;
+pub mod chat;
+pub mod clipimg;
 pub mod cursor;
 pub mod desk;
 pub mod displays;
@@ -19,7 +21,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
 
-use taildesk_proto::{DesktopCommand, DesktopEvent, DisplayInfo, InputEvent};
+use taildesk_proto::{DesktopCommand, DesktopEvent, DisplayInfo, InputEvent, RemoteAction};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub type EventTx = UnboundedSender<DesktopEvent>;
@@ -56,7 +58,7 @@ impl Backend {
         let (itx, irx) = mpsc::channel();
         let ui = ui::spawn(events.clone());
         let t1 = capture::spawn(events.clone(), shared.clone(), crx);
-        let t2 = input::spawn(shared, irx);
+        let t2 = input::spawn(shared, irx, events.clone());
         Backend { events, cap: ctx, input: itx, ui, threads: vec![t1, t2], in_process }
     }
 
@@ -89,6 +91,40 @@ impl Backend {
                     Some(crate::win::session::console_download_dir())
                 };
                 let _ = self.events.send(DesktopEvent::DownloadDir { req, path });
+            }
+            DesktopCommand::Chat { msg } => self.ui.send(ui::UiCmd::Chat(msg)),
+            DesktopCommand::SetClipboardImage { png } => self.ui.send(ui::UiCmd::SetClipboardImage(png)),
+            DesktopCommand::Action { req, action: RemoteAction::BlockInput { on } } => {
+                let _ = self.input.send(input::InputCmd::Block { req, on });
+            }
+            // 아래는 서비스가 처리한다. run 모드(현재 사용자 한 프로세스)에서만 여기서.
+            DesktopCommand::GetUserDirs { req } => {
+                let dirs = if self.in_process {
+                    crate::win::session::user_dirs_for(None, std::env::var("USERNAME").unwrap_or_default())
+                } else {
+                    crate::win::session::console_user_dirs()
+                };
+                let _ = self.events.send(DesktopEvent::UserDirs { req, dirs });
+            }
+            DesktopCommand::Trash { req, paths } => {
+                let ev = self.events.clone();
+                let in_process = self.in_process;
+                std::thread::spawn(move || {
+                    let error = if in_process {
+                        crate::win::user_ops::trash_paths(&paths).err().map(|e| e.message().to_string())
+                    } else {
+                        Some("휴지통은 서비스가 처리합니다".to_string())
+                    };
+                    let _ = ev.send(DesktopEvent::TrashDone { req, error });
+                });
+            }
+            DesktopCommand::Action { req, action } => {
+                let result = match action {
+                    RemoteAction::LockScreen if self.in_process => crate::win::user_ops::lock_workstation().map(|()| "화면을 잠갔습니다".to_string()),
+                    RemoteAction::RestartAgent if self.in_process => Err("디버그 run 모드에서는 다시 시작할 수 없습니다".into()),
+                    _ => Err("이 동작은 서비스가 처리합니다".into()),
+                };
+                let _ = self.events.send(DesktopEvent::ActionResult { req, result });
             }
             DesktopCommand::Shutdown => {}
             _ => tracing::debug!("모르는 명령 무시"),

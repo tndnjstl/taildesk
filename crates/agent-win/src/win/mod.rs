@@ -7,6 +7,7 @@ mod selftest;
 mod service;
 mod session;
 mod supervisor;
+mod user_ops;
 mod util;
 
 const USAGE: &str = "\
@@ -24,11 +25,17 @@ taildesk-agent — TailDesk 윈도우 에이전트
   taildesk-agent pipe-test [--out 파일] [--png 파일] [--stream 초] [--banner 초]
                                         개발용(SYSTEM 전용): 서비스 감독 + 헬퍼 경로 시험 (코어 없이)
   taildesk-agent version
-  (service, helper --pipe <이름> 은 내부용)";
+  (service, helper --pipe <이름>, user-trash, user-lock 은 내부용)";
 
 pub fn main(args: Vec<String>) -> i32 {
     let cmd = args.first().map(String::as_str).unwrap_or("");
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    // 서비스가 콘솔 사용자로 창 없이 띄우는 내부 명령 (종료 코드가 결과)
+    match cmd {
+        "user-trash" => return user_ops::user_trash_main(rest),
+        "user-lock" => return user_ops::user_lock_main(),
+        _ => {}
+    }
     let r = match cmd {
         "service" => service::run(),
         "helper" => {

@@ -128,7 +128,18 @@ export type AgentControl =
   | { t: 'viewOnly'; on: boolean }
   | { t: 'notice'; level: 'info' | 'warn' | 'error' | string; text: string }
   | { t: 'fileStatus'; id: string; ok: boolean; path?: string; error?: string; received: number }
-  | { t: 'pong'; ts: number };
+  | { t: 'pong'; ts: number }
+  // ── 추가 기능 (구 에이전트는 보내지 않음) ──
+  /** 지원하는 추가 기능: "fs" | "chat" | "actions" | "clipImage" */
+  | { t: 'features'; list: string[] }
+  /** 채팅. fromId = 보낸 세션 id, 원격 PC 앞의 사람이면 "local". 접속 직후 최근 기록도 이것으로 온다 */
+  | { t: 'chat'; id: number; from: string; fromId: string; text: string; ts: number }
+  /** 원격 클립보드가 이미지로 바뀜 → fs 채널 clipImage{seq} 로 가져온다 */
+  | { t: 'clipImage'; seq: number; size: number; width: number; height: number }
+  /** 원격 PC 물리 입력 차단 상태 */
+  | { t: 'inputBlocked'; on: boolean; by?: string };
+
+export type ActionKind = 'lockScreen' | 'blockInput' | 'unblockInput' | 'restartAgent';
 
 export type ClientControl =
   | { t: 'display'; id: number }
@@ -137,11 +148,61 @@ export type ClientControl =
   | { t: 'quality'; maxBitrate: number | null; maxFps: number | null; scale: number | null }
   | { t: 'kick'; id: string }
   | { t: 'viewOnly'; on: boolean }
-  | { t: 'ping'; ts: number };
+  | { t: 'ping'; ts: number }
+  | { t: 'chat'; text: string }
+  | { t: 'action'; action: ActionKind };
 
 // ── 2.3 file ────────────────────────────────────────────────
 
 export type FileControl =
-  | { t: 'begin'; id: string; name: string; size: number }
+  /** dir = 저장할 원격 폴더 (없으면 콘솔 사용자의 다운로드 폴더) */
+  | { t: 'begin'; id: string; name: string; size: number; dir?: string }
   | { t: 'end'; id: string }
   | { t: 'cancel'; id: string };
+
+// ── 2.4 fs (원격 파일 관리자·클립보드 이미지) ─────────────────
+
+export const DC_FS = 'fs';
+/** 바이너리 메시지 하나의 최대 크기 (머리 4바이트 포함) */
+export const FS_CHUNK = 60 * 1024;
+/** 받은 바이트를 알리는 간격 (에이전트 창은 8MiB) */
+export const FS_ACK_EVERY = 1024 * 1024;
+
+export type FsRequest =
+  | { t: 'places'; id: number }
+  | { t: 'list'; id: number; path: string }
+  | { t: 'mkdir'; id: number; dir: string; name: string }
+  | { t: 'rename'; id: number; path: string; name: string }
+  | { t: 'delete'; id: number; paths: string[]; trash: boolean }
+  | { t: 'download'; id: number; paths: string[]; zipName?: string }
+  | { t: 'ack'; id: number; received: number }
+  | { t: 'cancel'; id: number }
+  | { t: 'clipImage'; id: number; seq: number }
+  | { t: 'putClipImage'; id: number; size: number };
+
+export interface FsPlace {
+  name: string;
+  path: string;
+  /** "home" | "desktop" | "documents" | "downloads" | "drive" | "volume" | "root" */
+  kind: string;
+}
+
+export interface FsEntry {
+  name: string;
+  dir: boolean;
+  size: number;
+  /** 유닉스 ms (모르면 0) */
+  mtime: number;
+  link?: boolean;
+  hidden?: boolean;
+}
+
+export type FsErrorCode = '' | 'notFound' | 'exists' | 'denied' | 'trashUnavailable' | 'canceled' | 'viewOnly' | 'invalid';
+
+export type FsResponse =
+  | { t: 'places'; id: number; sep: string; home: string; user: string; places: FsPlace[]; roots: FsPlace[] }
+  | { t: 'list'; id: number; path: string; parent?: string; entries: FsEntry[]; done: boolean; truncated?: boolean }
+  | { t: 'ok'; id: number; path?: string; message?: string }
+  | { t: 'error'; id: number; message: string; code?: FsErrorCode }
+  | { t: 'dlBegin'; id: number; name: string; size?: number; total: number; zip: boolean; files: number; mime?: string }
+  | { t: 'dlEnd'; id: number; size: number; skipped?: string[] };
