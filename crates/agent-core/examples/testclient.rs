@@ -103,7 +103,7 @@ async fn main() {
     }
     let send_file = match &a.send_file {
         Some(p) => match std::fs::read(p) {
-            Ok(data) => Some(SendFile { name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file.bin".into()), data, chunk: a.chunk }),
+            Ok(data) => Some(SendFile { name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file.bin".into()), data, chunk: a.chunk, dir: None }),
             Err(e) => {
                 eprintln!("실패: 파일 {} 을(를) 읽을 수 없습니다: {e}", p.display());
                 std::process::exit(1);
@@ -122,6 +122,7 @@ async fn main() {
         verbose: a.verbose,
         stop_after_frames: None,
         send_file,
+        script: Vec::new(),
     };
     let url = opts.url.clone();
     let r = match run(opts).await {

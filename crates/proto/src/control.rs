@@ -39,6 +39,30 @@ pub enum AgentControl {
         received: u64,
     },
     Pong { ts: f64 },
+    // ── 아래는 features 담당 추가 (모르는 메시지는 클라가 무시) ──
+    /// 이 에이전트가 지원하는 추가 기능 (control 이 열린 직후 한 번). 예 ["fs","chat","actions","clipImage"]
+    Features { list: Vec<String> },
+    /// 채팅 메시지 (시청자끼리 + 원격 PC 앞의 사람). fromId = 보낸 세션 id, 원격 PC 쪽이면 "local".
+    /// 접속 직후 최근 기록도 이 메시지들로 온다 (id 로 중복 거르기)
+    Chat { id: u64, from: String, from_id: String, text: String, ts: u64 },
+    /// 원격 클립보드가 이미지로 바뀜 → 필요하면 fs 채널 `clipImage{seq}` 로 가져온다
+    ClipImage { seq: u64, size: u64, width: u32, height: u32 },
+    /// 원격 PC 의 물리 입력 차단 상태 (by = 켠 사람)
+    InputBlocked {
+        on: bool,
+        #[serde(default)]
+        by: String,
+    },
+}
+
+/// 원격 동작 종류 (control `action`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActionKind {
+    LockScreen,
+    BlockInput,
+    UnblockInput,
+    RestartAgent,
 }
 
 /// 클라 → 에이전트.
@@ -65,4 +89,9 @@ pub enum ClientControl {
     /// 내 세션 보기 전용 켜기/끄기
     ViewOnly { on: bool },
     Ping { ts: f64 },
+    // ── 아래는 features 담당 추가 ──
+    /// 채팅 보내기 (모든 시청자 + 원격 PC 배너)
+    Chat { text: String },
+    /// 원격 동작 (보기 전용 세션은 거절). 결과는 notice (+ 입력 차단이면 inputBlocked)
+    Action { action: ActionKind },
 }

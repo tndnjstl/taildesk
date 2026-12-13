@@ -46,6 +46,8 @@ uuid = { version = "1", features = ["v4"] }
 # core 담당 추가: IPv6 전용 소켓(v6only) 바인드, 시험용 WebSocket 클라이언트
 socket2 = "0.6"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
+# features 담당 추가: 파일 관리자 zip 스트리밍의 CRC-32 (이미 Cargo.lock 에 있는 버전)
+crc32fast = "1"
 
 [profile.release]
 opt-level = 3

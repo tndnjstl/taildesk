@@ -4,6 +4,7 @@
 //! - [`input`]   : `input` 데이터채널 (마우스·키보드)
 //! - [`control`] : `control` 데이터채널 (화면 목록, 커서, 클립보드, 세션, 품질 …)
 //! - [`file`]    : `file` 데이터채널 (파일 올리기)
+//! - [`fs`]      : `fs` 데이터채널 (원격 파일 관리자·내려받기·클립보드 이미지)
 //! - [`api`]     : HTTP API (`/api/*`) 요청·응답 타입 — AI·CLI·대시보드용
 //! - [`desktop`] : 에이전트 코어 ↔ 플랫폼(윈도우/맥) 사이의 명령·이벤트
 //! - [`ipc`]     : 윈도우 서비스 ↔ 세션 헬퍼 사이 파이프 프레이밍(MessagePack)
@@ -17,6 +18,7 @@ pub mod api;
 pub mod control;
 pub mod desktop;
 pub mod file;
+pub mod fs;
 pub mod input;
 pub mod ipc;
 pub mod keys;
@@ -27,6 +29,7 @@ pub use api::*;
 pub use control::*;
 pub use desktop::*;
 pub use file::*;
+pub use fs::*;
 pub use input::*;
 pub use signal::*;
 

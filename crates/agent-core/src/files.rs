@@ -1,4 +1,5 @@
-//! `file` 데이터채널: begin → 바이너리 조각들 → end. 받은 파일은 플랫폼이 알려준 다운로드 폴더에 저장.
+//! `file` 데이터채널: begin → 바이너리 조각들 → end. 받은 파일은 플랫폼이 알려준 다운로드 폴더에 저장
+//! (begin 에 `dir` 이 있으면 그 폴더 — 파일 관리자에서 아무 폴더로 올리기).
 //! 결과는 control 의 `fileStatus`. 이름이 겹치면 ` (1)`, ` (2)` … 를 붙인다.
 
 use std::path::{Path, PathBuf};
@@ -111,7 +112,7 @@ pub async fn file_task(core: Arc<Core>, session: String, mut rx: mpsc::Receiver<
                     continue;
                 };
                 match ctl {
-                    FileControl::Begin { id, name, size } => {
+                    FileControl::Begin { id, name, size, dir: target } => {
                         if let Some(old) = cur.take() {
                             core.send_to(&session, status(&old.id, false, None, Some("새 파일이 시작되어 취소됨".into()), old.received));
                         }
@@ -121,7 +122,22 @@ pub async fn file_task(core: Arc<Core>, session: String, mut rx: mpsc::Receiver<
                             core.send_to(&session, status(&id, false, None, Some("보기 전용 세션은 파일을 보낼 수 없습니다".into()), 0));
                             continue;
                         }
-                        let dir = download_dir(&core).await;
+                        let dir = match target {
+                            Some(t) => match crate::fsmgr::clean_path(&t) {
+                                Ok(p) if tokio::fs::metadata(&p).await.map(|m| m.is_dir()).unwrap_or(false) => p,
+                                Ok(p) => {
+                                    rejected = true;
+                                    core.send_to(&session, status(&id, false, None, Some(format!("폴더가 없습니다: {}", crate::fsmgr::show(&p))), 0));
+                                    continue;
+                                }
+                                Err(e) => {
+                                    rejected = true;
+                                    core.send_to(&session, status(&id, false, None, Some(e), 0));
+                                    continue;
+                                }
+                            },
+                            None => download_dir(&core).await,
+                        };
                         if let Err(e) = tokio::fs::create_dir_all(&dir).await {
                             rejected = true;
                             core.send_to(&session, status(&id, false, None, Some(format!("폴더를 만들 수 없습니다: {} ({e})", dir.display())), 0));
