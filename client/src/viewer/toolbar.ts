@@ -1,14 +1,18 @@
-// 뷰어 도구 막대 (상단 가운데, 자동 숨김) + 패널(화면·클립보드·파일·특수키·품질·세션).
+// 뷰어 도구 막대 (상단 가운데, 자동 숨김) + 패널(화면·클립보드·파일·특수키·품질·세션·원격 동작).
+// 에이전트가 features 를 알려 주면 파일 버튼은 원격 파일 관리자를, 채팅·원격 동작 버튼은 그 기능을 연다.
 import { confirmButton, sessionLabel } from '../dashboard';
 import { copyText, h, sinceText, svg, toast } from '../dom';
 import { native } from '../env';
 import { I } from '../icons';
 import { settings, updateSettings } from '../settings';
 import { volumeSupported } from './audio';
+import { canReadImageClipboard, canWriteImageClipboard } from './clipimage';
+import { ask } from './dialog';
 import { uploadText } from './files';
+import { recordingSupported } from './recorder';
 import type { Quality, Viewer } from './viewer';
 
-type PanelKind = 'displays' | 'clipboard' | 'files' | 'keys' | 'quality' | 'sessions';
+type PanelKind = 'displays' | 'clipboard' | 'files' | 'keys' | 'quality' | 'sessions' | 'actions';
 
 interface Preset {
   id: string;
@@ -86,6 +90,7 @@ export class Toolbar {
   private fileInput: HTMLInputElement;
   /** (media) 소리 볼륨 (데스크톱 도구 막대에만) */
   private vol: HTMLInputElement;
+  private imageInput: HTMLInputElement;
   private cleanups: (() => void)[] = [];
   private panelSig = '';
 
@@ -124,6 +129,12 @@ export class Toolbar {
       this.poke();
     });
     this.vol.addEventListener('change', () => v.focusStage());
+    this.imageInput = h('input', { type: 'file', accept: 'image/*', hidden: true }) as HTMLInputElement;
+    this.imageInput.addEventListener('change', () => {
+      const f = this.imageInput.files?.[0];
+      this.imageInput.value = '';
+      if (f) void v.clipImages.send(f);
+    });
 
     const sep = () => h('span.tb-sep');
     this.bar = h(
@@ -138,7 +149,19 @@ export class Toolbar {
       b('viewOnly', I.eye, '보기 전용 켜기/끄기', () => v.setViewOnly(!v.viewOnly)),
       sep(),
       b('clipboard', I.clipboard, '클립보드', () => this.togglePanel('clipboard')),
-      b('files', I.upload, '파일 보내기', () => this.togglePanel('files')),
+      b('files', I.upload, '파일 보내기', () => {
+        if (v.features.has('fs')) {
+          if (this.open) this.closePanel();
+          // 좁은 화면에선 옆 패널을 하나만
+          if (!v.fileman.shown && v.chat.shown && !wideEnough()) v.chat.hide();
+          v.fileman.toggle();
+        } else this.togglePanel('files');
+      }),
+      b('chat', I.chat, '채팅', () => {
+        if (this.open) this.closePanel();
+        if (!v.chat.shown && v.fileman.shown && !wideEnough()) v.fileman.hide();
+        v.chat.toggle();
+      }),
       b('keys', I.command, '특수 키 보내기', () => this.togglePanel('keys')),
       b('kbd', I.keyboard, '키보드', () => v.softkeys.toggleKeyboard()),
       b('softbar', I.more, '특수키 줄 보이기/숨기기', () => v.softkeys.toggleBar()),
@@ -150,6 +173,12 @@ export class Toolbar {
       sep(),
       b('audio', I.volume, '소리 켜기/끄기', () => v.setAudio(!v.audioUi().on)),
       this.vol,
+      b('record', I.record, '녹화', () => {
+        if (v.recorder.active) v.recorder.stop();
+        else void v.recorder.start();
+      }),
+      b('actions', I.zap, '원격 동작 (잠그기·입력 차단·재시작)', () => this.togglePanel('actions')),
+      sep(),
       b('quality', I.gauge, '화질', () => this.togglePanel('quality')),
       b('sessions', I.users, '이 PC 에 연결된 세션', () => this.togglePanel('sessions')),
       b('stats', I.activity, '통계', () => updateSettings({ showStats: !settings().showStats })),
@@ -165,6 +194,7 @@ export class Toolbar {
     this.btn.sessions.appendChild(h('span.tb-count'));
     this.btn.clipboard.appendChild(h('span.tb-dot'));
     this.btn.files.appendChild(h('span.tb-count'));
+    this.btn.chat.appendChild(h('span.tb-count'));
 
     this.handle = h('button.tb-handle', { type: 'button', 'aria-label': '도구 막대 열기', title: '도구 막대' }, svg(I.chevronDown));
     this.handle.addEventListener('click', (e) => {
@@ -181,7 +211,7 @@ export class Toolbar {
     this.wrap.addEventListener('pointerleave', (e) => {
       if (e.pointerType === 'mouse') this.scheduleHide(1200);
     });
-    v.el.append(this.wrap, this.panel, this.fileInput);
+    v.el.append(this.wrap, this.panel, this.fileInput, this.imageInput);
 
     // 화면 위쪽 가장자리로 마우스를 올리면 나타남
     const onMove = (e: PointerEvent) => {
@@ -210,6 +240,16 @@ export class Toolbar {
       if (this.open === 'files') this.renderPanel();
     });
     this.cleanups.push(offFiles);
+    let countTimer = 0;
+    this.cleanups.push(
+      v.fs.onChange(() => {
+        if (countTimer) return;
+        countTimer = window.setTimeout(() => {
+          countTimer = 0;
+          this.updateFileCount();
+        }, 200);
+      }),
+    );
 
     // 처음엔 잠깐 보여 줘서 위치를 알게 함
     this.update();
@@ -331,16 +371,30 @@ export class Toolbar {
     }
     b.sessions.classList.toggle('alert', others > 0);
     const clipDot = b.clipboard.querySelector('.tb-dot') as HTMLElement | null;
-    if (clipDot) clipDot.hidden = !v.remoteClipUnread;
-    const fc = b.files.querySelector('.tb-count') as HTMLElement | null;
-    if (fc) {
-      const n = v.files.pendingCount;
-      fc.textContent = n ? String(n) : '';
-      fc.hidden = !n;
-    }
-    for (const k of ['displays', 'clipboard', 'files', 'keys', 'quality', 'sessions'] as PanelKind[]) b[k].classList.toggle('active', this.open === k);
-    b.files.disabled = v.viewOnly;
+    if (clipDot) clipDot.hidden = !v.remoteClipUnread && !v.clipImages.unread;
+    this.updateFileCount();
+    const fsOn = v.features.has('fs');
+    for (const k of ['displays', 'clipboard', 'files', 'keys', 'quality', 'sessions', 'actions'] as PanelKind[]) b[k].classList.toggle('active', this.open === k);
+    // 원격 파일 관리자: 보기 전용이어도 목록·내려받기는 됨
+    b.files.disabled = fsOn ? false : v.viewOnly;
+    b.files.classList.toggle('active', fsOn ? v.fileman.shown : this.open === 'files');
+    b.files.title = fsOn ? '원격 파일 (탐색·내려받기·올리기)' : '파일 보내기';
+    setIcon(b.files, fsOn ? I.folderOpen : I.upload);
     b.keys.disabled = v.viewOnly;
+    b.chat.hidden = !v.features.has('chat');
+    b.chat.classList.toggle('active', v.chat.shown);
+    const cc = b.chat.querySelector('.tb-count') as HTMLElement | null;
+    if (cc) {
+      cc.textContent = v.chat.unread ? String(Math.min(99, v.chat.unread)) : '';
+      cc.hidden = !v.chat.unread;
+    }
+    b.record.hidden = !recordingSupported();
+    b.record.classList.toggle('rec-on', v.recorder.active);
+    b.record.title = v.recorder.active ? `녹화 멈추고 저장 (${v.recorder.elapsedText()})` : '이 화면 녹화하기';
+    setIcon(b.record, v.recorder.active ? I.stop : I.record);
+    b.actions.hidden = !v.features.has('actions');
+    b.actions.disabled = v.viewOnly;
+    b.actions.classList.toggle('alert', !!v.inputBlocked);
     this.wrap.classList.toggle('open', this.shown || !!this.open || this.pinned);
     if (this.open && this.open !== 'files' && this.open !== 'clipboard') {
       // 내용이 바뀐 경우에만 다시 그림 (끊기 버튼의 '정말?' 상태 유지)
@@ -360,6 +414,8 @@ export class Toolbar {
         return JSON.stringify([k, v.sessions, v.selfId, Math.floor(Date.now() / 60000)]);
       case 'keys':
         return JSON.stringify([k, v.hostInfo?.os]);
+      case 'actions':
+        return JSON.stringify([k, v.inputBlocked, v.viewOnly, v.hostInfo?.os]);
       default:
         return k;
     }
@@ -484,6 +540,9 @@ export class Toolbar {
       case 'files':
         body = this.filesPanel(head);
         break;
+      case 'actions':
+        body = this.actionsPanel(head);
+        break;
     }
     this.panelSig = this.sigFor(k);
     this.panel.className = `panel panel-${k}`;
@@ -577,6 +636,121 @@ export class Toolbar {
           h('span', null, '원격에 타이핑'),
         ),
       ),
+      ...this.clipImageSection(),
+    ];
+  }
+
+  /** 클립보드 패널의 이미지 부분 (clipImage 기능이 있을 때) */
+  private clipImageSection(): HTMLElement[] {
+    const v = this.v;
+    if (!v.features.has('clipImage')) return [];
+    const ci = v.clipImages;
+    const r = ci.remote;
+    const out: HTMLElement[] = [h('div.sub-title', null, '이미지')];
+    if (r) {
+      out.push(
+        h(
+          'div.clip-img',
+          null,
+          ci.url ? h('img.clip-preview', { src: ci.url, alt: '원격 클립보드 이미지' }) : h('div.clip-ph', null, svg(I.image), h('span', null, ci.busy ? '받는 중…' : `원격 PC 클립보드: ${r.width}×${r.height} 이미지`)),
+          h(
+            'div.row',
+            null,
+            !ci.url &&
+              h(
+                'button.btn.sm.ghost',
+                {
+                  type: 'button',
+                  disabled: ci.busy,
+                  onclick: async () => {
+                    try {
+                      await ci.fetch();
+                    } catch (e) {
+                      toast(`이미지를 받지 못했습니다: ${(e as Error).message}`, { level: 'error' });
+                    }
+                    if (this.open === 'clipboard') this.renderPanel();
+                  },
+                },
+                svg(I.download),
+                h('span', null, '미리 보기'),
+              ),
+            canWriteImageClipboard() &&
+              h(
+                'button.btn.sm',
+                {
+                  type: 'button',
+                  onclick: async () => {
+                    await ci.copyToLocal();
+                    if (this.open === 'clipboard') this.renderPanel();
+                  },
+                },
+                svg(I.copy),
+                h('span', null, '이 기기에 복사'),
+              ),
+            h('button.btn.sm.ghost', { type: 'button', onclick: () => void ci.save().then(() => this.open === 'clipboard' && this.renderPanel()) }, svg(I.download), h('span', null, '파일로 저장')),
+          ),
+        ),
+      );
+    } else out.push(h('div.panel-note', null, '원격 PC 에서 이미지를 복사하면 여기에 나타납니다.'));
+    out.push(
+      h(
+        'div.row',
+        null,
+        h('button.btn.sm.ghost', { type: 'button', disabled: v.viewOnly, onclick: () => this.imageInput.click() }, svg(I.image), h('span', null, '이미지 골라 원격에 넣기')),
+        canReadImageClipboard() &&
+          h('button.btn.sm.ghost', { type: 'button', disabled: v.viewOnly, onclick: () => void ci.sendLocalClipboard() }, svg(I.clipboard), h('span', null, '내 클립보드 이미지 보내기')),
+      ),
+      h('div.panel-note.small', null, '원격 화면에서 Ctrl/Cmd+V 로 이미지를 붙여넣어도 원격 클립보드로 들어갑니다.'),
+    );
+    if (r) ci.unread = false;
+    return out;
+  }
+
+  private updateFileCount(): void {
+    const fc = this.btn.files?.querySelector('.tb-count') as HTMLElement | null;
+    if (!fc) return;
+    const n = this.v.files.pendingCount + this.v.fs.activeDownloads;
+    fc.textContent = n ? String(n) : '';
+    fc.hidden = !n;
+  }
+
+  private actionsPanel(head: (t: string, extra?: HTMLElement) => HTMLElement): HTMLElement[] {
+    const v = this.v;
+    const win = v.hostInfo?.os === 'windows';
+    const blocked = !!v.inputBlocked;
+    const item = (icon: string, title: string, desc: string, run: () => void, cls = '') =>
+      h(`button.opt.act${cls}`, { type: 'button', disabled: v.viewOnly, onclick: run }, h('span.opt-title', null, svg(icon), title), h('span.opt-desc', null, desc));
+    const confirmThen = async (title: string, text: string, ok: string, a: Parameters<typeof v.action>[0]) => {
+      this.closePanel();
+      const r = await ask({ title, text, ok, danger: true });
+      if (r === 'ok' && v.action(a)) toast('요청을 보냈습니다', { ms: 1500 });
+    };
+    return [
+      head('원격 동작'),
+      ...(v.viewOnly ? [h('div.panel-note', null, '보기 전용 상태에서는 쓸 수 없습니다.')] : []),
+      item(I.lock, '화면 잠그기', '원격 PC 를 잠금 화면으로 바꿉니다. 다시 쓰려면 그 PC 의 비밀번호가 필요합니다.', () =>
+        void confirmThen('화면 잠그기', '원격 PC 를 잠급니다. 원격 PC 앞의 사람도, 이 화면에서도 비밀번호를 입력해야 다시 쓸 수 있습니다. 계속할까요?', '잠그기', 'lockScreen'),
+      ),
+      blocked
+        ? item(I.ban, '입력 차단 풀기', `원격 PC 앞의 키보드·마우스를 다시 쓸 수 있게 합니다.${v.inputBlocked?.by ? ` (켠 사람: ${v.inputBlocked.by})` : ''}`, () => {
+            this.closePanel();
+            if (v.action('unblockInput')) toast('입력 차단 풀기를 요청했습니다', { ms: 1500 });
+          }, '.on')
+        : item(
+            I.ban,
+            '원격 입력 차단',
+            `원격 PC 앞의 키보드·마우스 입력을 막습니다 (내 원격 조작은 됩니다).${win ? ' 원격 PC 에서 Ctrl+Alt+Del 을 누르면 풀립니다.' : ''} 조작하는 시청자가 모두 나가면 자동으로 풀립니다.`,
+            () =>
+              void confirmThen(
+                '원격 입력 차단',
+                `원격 PC 앞의 사람이 키보드·마우스를 쓸 수 없게 됩니다.${win ? ' (원격 PC 에서 Ctrl+Alt+Del 을 누르면 풀립니다)' : ''} 계속할까요?`,
+                '입력 막기',
+                'blockInput',
+              ),
+          ),
+      item(I.refresh, '에이전트 다시 시작', 'TailDesk 에이전트를 다시 시작합니다. 잠시 끊겼다가 자동으로 다시 연결됩니다.', () =>
+        void confirmThen('에이전트 다시 시작', '이 PC 에 연결된 모든 시청자의 연결이 잠시 끊깁니다. 계속할까요?', '다시 시작', 'restartAgent'),
+      ),
     ];
   }
 
@@ -604,6 +778,11 @@ export class Toolbar {
       }),
     ];
   }
+}
+
+/** 파일 관리자와 채팅을 나란히 둘 만큼 넓은가 (styles.css 의 1240px 와 같음) */
+function wideEnough(): boolean {
+  return window.matchMedia('(min-width: 1240px)').matches;
 }
 
 /** 아이콘이 바뀔 때만 SVG 를 새로 만든다 */

@@ -37,7 +37,9 @@ pub mod abr;
 mod actions;
 mod api;
 mod core;
+mod features;
 mod files;
+mod fsmgr;
 pub mod h264;
 mod rtc;
 mod server;
@@ -47,6 +49,7 @@ mod tailscale;
 pub mod testclient;
 pub mod testdesk;
 mod web;
+mod zipw;
 
 /// 에이전트 설정.
 #[derive(Debug, Clone)]

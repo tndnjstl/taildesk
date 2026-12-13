@@ -10,7 +10,7 @@
 //! taildesk-agent shot [-o a.png] [--display N] [--scale S] [--jpeg]
 //! taildesk-agent stream-test [--seconds N] [--fps F] [--scale S] [--bitrate B] [--audio]
 //! taildesk-agent enc-bench [--width W] [--height H] [--fps F] [--seconds N] [--encoder hw|sw|both]
-//! taildesk-agent banner-test [--seconds N]
+//! taildesk-agent banner-test [--seconds N] [--chat]
 //! taildesk-agent cursor-test [-o c.png]
 //! taildesk-agent clip-test
 //! taildesk-agent input-test [--text S] [--key Code] [--toggle-lang] [--move X Y] [--click] [--scroll DY]
@@ -30,6 +30,8 @@ mod clipboard;
 mod cursor;
 #[cfg(target_os = "macos")]
 mod displays;
+#[cfg(target_os = "macos")]
+mod features;
 #[cfg(target_os = "macos")]
 mod input;
 #[cfg(target_os = "macos")]

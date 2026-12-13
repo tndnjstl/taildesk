@@ -114,6 +114,55 @@ pub enum DesktopCommand {
     /// (media 추가) 원격 소리 캡처·인코딩 켜기/끄기. 소리를 켠 시청자가 한 명이라도 있으면 on.
     /// on 인 동안 플랫폼은 [`DesktopEvent::Audio`] 를 20ms 마다 보낸다 (무음이면 무음 패킷).
     SetAudio { on: bool },
+    // ── 아래는 features 담당 추가 (모르는 명령은 플랫폼이 무시 → 코어는 시간 초과로 처리) ──
+    /// 콘솔 사용자의 홈·바탕 화면·문서·다운로드 폴더 (파일 관리자 시작 위치). 응답 = [`DesktopEvent::UserDirs`]
+    GetUserDirs { req: u64 },
+    /// 콘솔 사용자의 휴지통으로 옮기기. 응답 = [`DesktopEvent::TrashDone`]
+    Trash { req: u64, paths: Vec<String> },
+    /// 시청자가 보낸 채팅 → 원격 PC 화면(배너)에 표시
+    Chat { msg: ChatMessage },
+    /// 원격 동작 (화면 잠그기·입력 차단·에이전트 재시작). 응답 = [`DesktopEvent::ActionResult`]
+    Action { req: u64, action: RemoteAction },
+    /// 원격 클립보드에 이미지(PNG) 넣기
+    SetClipboardImage {
+        #[serde(with = "serde_bytes")]
+        png: Vec<u8>,
+    },
+}
+
+/// 콘솔 사용자 폴더들 (모르는 값은 빈 문자열).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserDirs {
+    pub user: String,
+    pub home: String,
+    pub desktop: String,
+    pub documents: String,
+    pub downloads: String,
+}
+
+/// 채팅 메시지 하나.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    /// 코어가 붙이는 일련번호 (중복 표시 방지)
+    pub id: u64,
+    /// 보낸 사람 표시 이름 ("macbook-pro(tndnjstl)", 원격 PC 쪽이면 콘솔 사용자 이름)
+    pub from: String,
+    /// 보낸 세션 id. 원격 PC 앞의 사람이면 "local"
+    pub from_id: String,
+    pub text: String,
+    /// 유닉스 ms
+    pub ts: u64,
+}
+
+/// 원격 동작.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteAction {
+    /// 화면 잠그기 (윈도우 LockWorkStation, 맥 잠금 화면)
+    LockScreen,
+    /// 원격 PC 의 물리 키보드·마우스 막기/풀기 (원격 입력은 계속 됨)
+    BlockInput { on: bool },
+    /// 에이전트 프로세스 다시 시작 (서비스/LaunchAgent 가 다시 띄움)
+    RestartAgent,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -173,6 +222,23 @@ pub enum DesktopEvent {
     KickRequest { id: String },
     /// 플랫폼 쪽 로그 (윈도우 헬퍼 로그를 서비스 로그로 모으기 위함)
     Log { level: String, msg: String },
+    // ── 아래는 features 담당 추가 ──
+    UserDirs { req: u64, dirs: Option<UserDirs> },
+    /// 휴지통 결과. error = None 이면 모두 옮김
+    TrashDone { req: u64, error: Option<String> },
+    /// 원격 PC 앞의 사람이 배너에서 보낸 채팅 답장
+    ChatReply { text: String },
+    /// 원격 동작 결과: Ok(알림 문구) / Err(오류 문구)
+    ActionResult { req: u64, result: Result<String, String> },
+    /// 입력 차단 상태가 저절로 바뀜 (예: 원격 PC 에서 Ctrl+Alt+Del 로 풀림)
+    InputBlocked { on: bool, reason: String },
+    /// 원격 PC 클립보드가 이미지로 바뀜 (PNG)
+    ClipboardImage {
+        #[serde(with = "serde_bytes")]
+        png: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
     /// (media 추가) Opus 패킷 하나 (48kHz 스테레오, 보통 20ms = 960 샘플). `SetAudio{on:true}` 동안만.
     Audio {
         #[serde(with = "serde_bytes")]

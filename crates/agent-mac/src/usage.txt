@@ -13,8 +13,9 @@ TailDesk 맥 에이전트
       캡처 + H.264 인코딩만 돌려 fps · 인코딩 시간 · CPU 측정 (--audio: 시스템 소리 패킷·레벨도)
   taildesk-agent enc-bench [--width W] [--height H] [--fps F] [--seconds N] [--encoder hw|sw|both]
       화면 없이 합성 프레임으로 하드웨어(VideoToolbox)·소프트웨어(openh264) 인코더 CPU · fps 비교
-  taildesk-agent banner-test [--seconds N]
-      가짜 세션 2개로 배너 표시 ([끊기] 누르면 출력)
+  taildesk-agent banner-test [--seconds N] [--chat]
+      가짜 세션 2개로 배너 표시 ([끊기] 누르면 출력). --chat 이면 채팅 2개를 표시하고
+      포커스·활성화가 그대로인지 확인 (답장 칸에 직접 입력하면 출력)
   taildesk-agent cursor-test [-o 커서.png]
       현재 커서 모양·위치
   taildesk-agent clip-test

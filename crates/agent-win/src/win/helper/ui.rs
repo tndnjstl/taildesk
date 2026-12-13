@@ -1,16 +1,18 @@
-//! UI 스레드: '원격 연결 중' 배너 + 클립보드 감시/쓰기.
+//! UI 스레드: '원격 연결 중' 배너 + 채팅 창 + 클립보드 감시/쓰기.
 //!
-//! - 배너: 항상 위·활성화 안 됨·작업 표시줄에 안 보임, 화면 위 가운데, 맑은 고딕, 세션마다 [끊기] 버튼.
+//! - 배너: 항상 위·활성화 안 됨·작업 표시줄에 안 보임, 화면 위 가운데, 맑은 고딕, [채팅] 버튼과 세션마다 [끊기] 버튼.
 //!   `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 로 원격 화면엔 안 찍힌다. 세션 0개면 숨김.
+//! - 채팅 창: [`super::chat`] (새 메시지는 표시만, 포커스를 가져가지 않음).
 //! - 클립보드: 메시지 전용 창 + `AddClipboardFormatListener`. CF_UNICODETEXT 가 바뀌면 `Clipboard` 이벤트
-//!   (우리가 넣은 값은 되돌려 보내지 않음).
+//!   (우리가 넣은 값은 되돌려 보내지 않음). 텍스트 없이 이미지만 있으면(시청자가 있을 때만) PNG 로 바꿔
+//!   `ClipboardImage` 이벤트 ([`super::clipimg`]).
 //! - 이 스레드는 winsta0\default 에 남는다 (창이 있는 스레드는 데스크톱을 옮길 수 없음).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use taildesk_proto::{DesktopEvent, SessionInfo, SessionKind};
+use taildesk_proto::{ChatMessage, DesktopEvent, SessionInfo, SessionKind};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
@@ -44,6 +46,8 @@ use crate::win::util::wide;
 
 pub enum UiCmd {
     Banner(Vec<SessionInfo>),
+    Chat(ChatMessage),
+    SetClipboardImage(Vec<u8>),
     SetClipboard(String),
     GetClipboard(u64),
     Quit,
@@ -53,6 +57,8 @@ const WM_UICMD: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_TOPMOST: usize = 1;
 const CLIP_MAX: usize = 4 * 1024 * 1024;
+/// 배너의 [채팅] 버튼 id
+const CHAT_BUTTON: &str = "__chat";
 
 /// UI 스레드로 명령 보내기
 #[derive(Clone)]
@@ -100,6 +106,8 @@ struct UiState {
     /// 우리가 넣은 클립보드 텍스트와 그때의 시퀀스 번호 (되돌려 보내지 않기)
     our_clip: Option<(String, u32)>,
     last_clip_sent: Option<String>,
+    /// 마지막으로 보낸 클립보드 이미지의 시퀀스 번호
+    last_image_seq: Option<u32>,
 }
 
 thread_local! {
@@ -170,6 +178,9 @@ fn ui_thread(events: EventTx, handle: UiHandle, ready: std::sync::mpsc::Sender<(
             let _ = SetWindowDisplayAffinity(banner, WDA_MONITOR);
             WDA_MONITOR
         };
+        if let Err(e) = super::chat::create(hinst.into(), events.clone()) {
+            tracing::warn!("채팅 창 만들기 실패: {e}");
+        }
         let pref = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(banner, DWMWA_WINDOW_CORNER_PREFERENCE, (&pref as *const windows::Win32::Graphics::Dwm::DWM_WINDOW_CORNER_PREFERENCE).cast(), std::mem::size_of_val(&pref) as u32);
         if let Err(e) = AddClipboardFormatListener(msg_hwnd) {
@@ -194,6 +205,7 @@ fn ui_thread(events: EventTx, handle: UiHandle, ready: std::sync::mpsc::Sender<(
                 font_dpi: 0,
                 our_clip: None,
                 last_clip_sent: None,
+                last_image_seq: None,
             })
         });
         if let Ok(mut g) = handle.hwnd.lock() {
@@ -204,10 +216,14 @@ fn ui_thread(events: EventTx, handle: UiHandle, ready: std::sync::mpsc::Sender<(
         drain_queue();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if super::chat::filter(&msg) {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         let _ = RemoveClipboardFormatListener(msg_hwnd);
+        super::chat::destroy();
         with_state(|s| {
             let _ = DestroyWindow(s.banner);
             free_fonts(s);
@@ -223,7 +239,26 @@ fn drain_queue() {
         let cmd = with_state(|s| s.queue.lock().ok().and_then(|mut q| q.pop_front())).flatten();
         let Some(cmd) = cmd else { break };
         match cmd {
-            UiCmd::Banner(list) => set_banner(list),
+            UiCmd::Banner(list) => {
+                if list.is_empty() {
+                    super::chat::reset();
+                }
+                set_banner(list);
+            }
+            UiCmd::Chat(m) => super::chat::on_message(m),
+            UiCmd::SetClipboardImage(png) => {
+                let hwnd = with_state(|s| s.msg_hwnd);
+                if let Some(h) = hwnd {
+                    match super::clipimg::write_png(h, &png) {
+                        Ok(()) => {
+                            let seq = unsafe { GetClipboardSequenceNumber() };
+                            with_state(|s| s.our_clip = Some((String::new(), seq)));
+                            tracing::info!("클립보드 ← 이미지 ({} 바이트)", png.len());
+                        }
+                        Err(e) => tracing::warn!("클립보드 이미지 쓰기 실패: {e}"),
+                    }
+                }
+            }
             UiCmd::SetClipboard(text) => {
                 let hwnd = with_state(|s| s.msg_hwnd);
                 if let Some(h) = hwnd {
@@ -253,7 +288,7 @@ fn drain_queue() {
 
 // ---------------- 클립보드 ----------------
 
-fn open_clip(hwnd: HWND) -> bool {
+pub(super) fn open_clip(hwnd: HWND) -> bool {
     for _ in 0..10 {
         if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
             return true;
@@ -328,6 +363,10 @@ fn on_clipboard_update() {
     if ours {
         return;
     }
+    if super::clipimg::image_only_available() {
+        on_clipboard_image(hwnd, seq);
+        return;
+    }
     let Some(text) = read_clipboard(hwnd) else { return };
     if text.len() > CLIP_MAX {
         return;
@@ -339,6 +378,24 @@ fn on_clipboard_update() {
         s.our_clip = None;
         s.last_clip_sent = Some(text.clone());
         let _ = s.events.send(DesktopEvent::Clipboard { text });
+    });
+}
+
+/// 텍스트 없이 이미지만 복사됨: 시청자가 있으면 PNG 로 바꿔 보냄 (변환은 다른 스레드)
+fn on_clipboard_image(hwnd: HWND, seq: u32) {
+    let send = with_state(|s| !s.sessions.is_empty() && s.last_image_seq != Some(seq)).unwrap_or(false);
+    if !send {
+        return;
+    }
+    with_state(|s| s.last_image_seq = Some(seq));
+    let Some(raw) = super::clipimg::read_raw(hwnd) else { return };
+    let Some(events) = with_state(|s| s.events.clone()) else { return };
+    let _ = std::thread::Builder::new().name("clipimg".into()).spawn(move || match super::clipimg::raw_to_png(raw) {
+        Some((png, width, height)) => {
+            tracing::info!("클립보드 → 이미지 {width}x{height} ({} 바이트)", png.len());
+            let _ = events.send(DesktopEvent::ClipboardImage { png, width, height });
+        }
+        None => tracing::info!("클립보드 이미지를 읽지 못함(형식·크기)"),
     });
 }
 
@@ -369,6 +426,9 @@ const DOT: (u8, u8, u8) = (234, 67, 53);
 const BTN: (u8, u8, u8) = (197, 57, 41);
 const BTN_HOVER: (u8, u8, u8) = (217, 48, 37);
 const BTN_PRESS: (u8, u8, u8) = (165, 39, 20);
+const CHAT_BTN: (u8, u8, u8) = (60, 64, 67);
+const CHAT_HOVER: (u8, u8, u8) = (78, 82, 86);
+const CHAT_PRESS: (u8, u8, u8) = (48, 50, 53);
 
 fn free_fonts(s: &mut UiState) {
     unsafe {
@@ -458,6 +518,10 @@ fn layout(s: &mut UiState) -> ((i32, i32), Vec<Button>) {
     let mut x = pad + k(10) + k(8); // 점 + 간격
     x += text_size(dc, s.font_bold, TITLE).0;
     let mut buttons = Vec::new();
+    let top = (h - btn_h) / 2;
+    x += gap;
+    buttons.push(Button { id: CHAT_BUTTON.into(), rect: RECT { left: x, top, right: x + btn_w, bottom: top + btn_h } });
+    x += btn_w;
     for si in &s.sessions {
         x += gap;
         x += text_size(dc, s.font, "·").0 + gap;
@@ -473,7 +537,7 @@ fn layout(s: &mut UiState) -> ((i32, i32), Vec<Button>) {
     ((x, h), buttons)
 }
 
-fn primary_work_area() -> (RECT, u32) {
+pub(super) fn primary_work_area() -> (RECT, u32) {
     unsafe {
         let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -580,6 +644,28 @@ fn paint(hwnd: HWND) {
             draw(mem, s.font_bold, FG, TITLE, &mut RECT { left: x, top: 0, right: x + tw + 2, bottom: h }, false);
             x += tw;
             let gap = k(10);
+            if let Some(b) = s.buttons.first() {
+                let c = if s.pressed == Some(0) {
+                    CHAT_PRESS
+                } else if s.hover == Some(0) {
+                    CHAT_HOVER
+                } else {
+                    CHAT_BTN
+                };
+                let br = CreateSolidBrush(rgb(c.0, c.1, c.2));
+                let pen = CreatePen(PS_SOLID, 1, rgb(c.0, c.1, c.2));
+                let ob = SelectObject(mem, HGDIOBJ(br.0));
+                let op = SelectObject(mem, HGDIOBJ(pen.0));
+                let r = b.rect;
+                let _ = RoundRect(mem, r.left, r.top, r.right, r.bottom, k(10), k(10));
+                SelectObject(mem, ob);
+                SelectObject(mem, op);
+                let _ = DeleteObject(HGDIOBJ(br.0));
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+                let mut rr = r;
+                draw(mem, s.font, (255, 255, 255), "채팅", &mut rr, true);
+                x = r.right;
+            }
             for (i, si) in s.sessions.iter().enumerate() {
                 x += gap;
                 let dw = text_size(mem, s.font, "·").0;
@@ -589,10 +675,10 @@ fn paint(hwnd: HWND) {
                 let lw = text_size(mem, s.font, &label).0;
                 draw(mem, s.font, FG, &label, &mut RECT { left: x, top: 0, right: x + lw + 2, bottom: h }, false);
                 x += lw + k(8);
-                if let Some(b) = s.buttons.get(i) {
-                    let c = if s.pressed == Some(i) {
+                if let Some(b) = s.buttons.get(i + 1) {
+                    let c = if s.pressed == Some(i + 1) {
                         BTN_PRESS
-                    } else if s.hover == Some(i) {
+                    } else if s.hover == Some(i + 1) {
                         BTN_HOVER
                     } else {
                         BTN
@@ -688,18 +774,26 @@ unsafe extern "system" fn banner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             unsafe {
                 let _ = ReleaseCapture();
             }
-            with_state(|s| {
+            let clicked = with_state(|s| {
                 let h = hit(s, lp);
-                if let (Some(p), Some(h)) = (s.pressed, h) {
-                    if p == h {
-                        if let Some(b) = s.buttons.get(h) {
-                            tracing::info!("배너에서 끊기: {}", b.id);
-                            let _ = s.events.send(DesktopEvent::KickRequest { id: b.id.clone() });
-                        }
-                    }
-                }
+                let id = match (s.pressed, h) {
+                    (Some(p), Some(h)) if p == h => s.buttons.get(h).map(|b| b.id.clone()),
+                    _ => None,
+                };
                 s.pressed = None;
-            });
+                id
+            })
+            .flatten();
+            match clicked.as_deref() {
+                Some(CHAT_BUTTON) => super::chat::toggle(),
+                Some(id) => {
+                    tracing::info!("배너에서 끊기: {id}");
+                    with_state(|s| {
+                        let _ = s.events.send(DesktopEvent::KickRequest { id: id.to_string() });
+                    });
+                }
+                None => {}
+            }
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }

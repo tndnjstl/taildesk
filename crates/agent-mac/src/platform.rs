@@ -11,7 +11,7 @@ use objc2::runtime::AnyObject;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGSessionCopyCurrentDictionary;
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
-use taildesk_proto::{DesktopCommand, DesktopEvent, InputEvent};
+use taildesk_proto::{DesktopCommand, DesktopEvent, InputEvent, RemoteAction};
 
 use crate::capture::{self, CapMsg, SharedStats};
 use crate::clipboard::{self, ClipMsg};
@@ -103,6 +103,33 @@ impl Platform {
             }
             DesktopCommand::SetAudio { on } => {
                 let _ = self.audio.send(AudMsg::Set(on));
+            }
+            DesktopCommand::GetUserDirs { req } => {
+                self.shared.send(DesktopEvent::UserDirs { req, dirs: Some(crate::features::user_dirs()) });
+            }
+            DesktopCommand::Trash { req, paths } => {
+                // 많으면 오래 걸릴 수 있어 따로
+                let shared = self.shared.clone();
+                std::thread::spawn(move || {
+                    let error = autoreleasepool(|_| crate::features::trash(&paths));
+                    shared.send(DesktopEvent::TrashDone { req, error });
+                });
+            }
+            DesktopCommand::Chat { msg } => {
+                tracing::info!("채팅 [{}] {} 글자 → 배너", msg.from, msg.text.chars().count());
+                crate::banner::chat(msg);
+            }
+            DesktopCommand::Action { req, action } => {
+                tracing::info!("원격 동작: {action:?}");
+                let result = match action {
+                    RemoteAction::LockScreen => crate::features::lock_screen(),
+                    RemoteAction::BlockInput { on } => crate::features::block_input(on),
+                    RemoteAction::RestartAgent => crate::features::restart_agent(),
+                };
+                self.shared.send(DesktopEvent::ActionResult { req, result });
+            }
+            DesktopCommand::SetClipboardImage { png } => {
+                let _ = self.clip.send(ClipMsg::SetImage(png));
             }
             #[allow(unreachable_patterns)]
             other => tracing::debug!("처리하지 않는 명령: {other:?}"),

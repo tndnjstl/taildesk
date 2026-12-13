@@ -3,11 +3,16 @@ import { desktopStateText, openModal } from '../dashboard';
 import { copyText, h, svg, toast } from '../dom';
 import { native } from '../env';
 import { I, DEFAULT_CURSOR } from '../icons';
-import type { AgentControl, DesktopState, DisplayInfo, HostInfo, InputEvent, MediaStatus, SessionInfo, ClientControl } from '../proto';
+import type { ActionKind, AgentControl, DesktopState, DisplayInfo, HostInfo, InputEvent, MediaStatus, SessionInfo, ClientControl } from '../proto';
 import { RemoteSession, type Status } from '../session';
 import { onSettings, settings, settingsPanel, touchUiActive, updateSettings } from '../settings';
 import { RemoteAudio } from './audio';
+import { ChatPanel, type ChatMsg } from './chat';
+import { ClipImages } from './clipimage';
+import { FileManager } from './fileman';
 import { FileUploader } from './files';
+import { FsClient } from './fsclient';
+import { SessionRecorder } from './recorder';
 import { DesktopKeyboard } from './keyboard';
 import { DesktopMouse } from './mouse';
 import { SoftKeys } from './softkeys';
@@ -103,6 +108,10 @@ export class Viewer {
   viewOnly: boolean;
   remoteClip = '';
   remoteClipUnread = false;
+  /** 에이전트가 알려 준 추가 기능 ("fs" | "chat" | "actions" | "clipImage"). 구 에이전트는 비어 있음 */
+  features = new Set<string>();
+  /** 원격 PC 물리 입력 차단 상태 */
+  inputBlocked: { by: string } | null = null;
   private lastSentClip = '';
   private lastClipToast = 0;
 
@@ -140,6 +149,11 @@ export class Viewer {
   readonly softkeys: SoftKeys;
   readonly toolbar: Toolbar;
   readonly files: FileUploader;
+  readonly fs: FsClient;
+  readonly fileman: FileManager;
+  readonly chat: ChatPanel;
+  readonly recorder: SessionRecorder;
+  readonly clipImages: ClipImages;
 
   private timers: number[] = [];
   private cleanups: (() => void)[] = [];
@@ -187,10 +201,19 @@ export class Viewer {
       },
       error: (msg) => toast(`원격 PC: ${msg}`, { level: 'error' }),
       closing: () => this.freezeFrame(),
+      fs: (d) => this.fs.onMessage(d),
+      fsState: (open) => this.fs.setOpen(open),
     });
 
+    this.fs = new FsClient(this.session);
     this.files = new FileUploader(this);
+    this.recorder = new SessionRecorder(this);
+    this.clipImages = new ClipImages(this);
+    // 도구 막대가 처음 그릴 때 상태를 읽으므로 옆 패널을 먼저 만든다
+    this.fileman = new FileManager(this);
+    this.chat = new ChatPanel(this);
     this.toolbar = new Toolbar(this);
+    this.el.append(this.fileman.el, this.chat.el);
     this.keyboard = new DesktopKeyboard(this);
     this.mouse = new DesktopMouse(this);
     this.touch = new TouchInput(this);
@@ -241,7 +264,17 @@ export class Viewer {
     // 붙여넣기 이벤트 → 원격 클립보드
     const onPaste = (e: ClipboardEvent) => {
       if (isTextField(e.target)) return;
+      if (e.target instanceof Element && e.target.closest('.side-panel, .modal-wrap')) return;
       const text = e.clipboardData?.getData('text/plain') || '';
+      // 글 없이 이미지만 붙여넣음 → 원격 클립보드 이미지로
+      if (!text && this.features.has('clipImage')) {
+        const img = Array.from(e.clipboardData?.files || []).find((f) => f.type.startsWith('image/'));
+        if (img) {
+          e.preventDefault();
+          void this.clipImages.send(img);
+          return;
+        }
+      }
       this.keyboard.onPaste(text);
       if (text) e.preventDefault();
     };
@@ -276,7 +309,12 @@ export class Viewer {
     );
     this.statsEl.hidden = !settings().showStats;
 
-    this.timers.push(window.setInterval(() => void this.pollStats(), 1000));
+    this.timers.push(
+      window.setInterval(() => {
+        void this.pollStats();
+        if (this.recorder.active) this.renderRecBadge();
+      }, 1000),
+    );
 
     document.title = `${key} — TailDesk`;
     this.renderOverlay('connecting', '연결하는 중…');
@@ -289,6 +327,7 @@ export class Viewer {
     if (this.destroyed) return;
     this.destroyed = true;
     this.releaseAll();
+    this.recorder.stop();
     this.session.stop();
     for (const t of this.timers) clearInterval(t);
     for (const c of this.cleanups) c();
@@ -297,6 +336,8 @@ export class Viewer {
     this.softkeys.destroy();
     this.touch.destroy();
     this.files.destroy();
+    this.fileman.destroy();
+    this.clipImages.destroy();
     cancelAnimationFrame(this.drawRaf);
     void this.wakeLock?.release().catch(() => {});
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
@@ -462,6 +503,9 @@ export class Viewer {
     this.currentDisplay = host.currentDisplay;
     this.sessions = host.sessions || [];
     this.selfId = you.id;
+    this.chat.setSelf(you.id);
+    // 차단 상태는 접속 때 다시 알려 준다 (켜져 있을 때만)
+    this.inputBlocked = null;
     this.dstate = host.state;
     if (host.media) {
       this.media = host.media;
@@ -593,6 +637,7 @@ export class Viewer {
         if (m.on) this.releaseAll();
         this.applyViewOnlyClass();
         this.toolbar.update();
+        this.fileman.refreshUi();
         break;
       case 'notice':
         toast(m.text, { level: m.level === 'warn' ? 'warn' : m.level === 'error' ? 'error' : 'info' });
@@ -602,7 +647,58 @@ export class Viewer {
         break;
       case 'pong':
         break;
+      case 'features':
+        this.features = new Set(m.list || []);
+        // 바로 뒤에 오는 채팅은 지난 기록
+        this.chat.onReady();
+        this.toolbar.update();
+        break;
+      case 'chat':
+        this.chat.onMessage(m as ChatMsg);
+        break;
+      case 'clipImage':
+        this.clipImages.onNotice(m);
+        break;
+      case 'inputBlocked': {
+        const was = !!this.inputBlocked;
+        this.inputBlocked = m.on ? { by: m.by || '' } : null;
+        if (m.on && !was) toast(`원격 PC 의 키보드·마우스 입력을 막았습니다${m.by ? ` (${m.by})` : ''}`, { level: 'warn', ms: 5000 });
+        else if (!m.on && was) toast('원격 PC 의 입력 차단이 풀렸습니다', { level: 'info' });
+        this.renderBadges();
+        this.toolbar.update();
+        break;
+      }
     }
+  }
+
+  /** 녹화할 스트림: 받은 영상 + 소리 트랙 */
+  recordStream(): MediaStream | null {
+    const src = this.video.srcObject as MediaStream | null;
+    const tracks = new Map<string, MediaStreamTrack>();
+    for (const t of src?.getTracks() || []) if (t.readyState === 'live') tracks.set(t.id, t);
+    for (const r of this.session.pc?.getReceivers() || []) {
+      const t = r.track;
+      if (t && t.kind === 'audio' && t.readyState === 'live') tracks.set(t.id, t);
+    }
+    if (!tracks.size) return null;
+    return new MediaStream([...tracks.values()]);
+  }
+
+  renderRecBadge(): void {
+    this.renderBadges();
+  }
+
+  /** 원격 동작 요청 (결과는 notice 로 온다) */
+  action(a: ActionKind): boolean {
+    if (this.viewOnly) {
+      this.toastViewOnly();
+      return false;
+    }
+    if (!this.control({ t: 'action', action: a })) {
+      toast('연결되지 않아 보내지 못했습니다', { level: 'warn' });
+      return false;
+    }
+    return true;
   }
 
   private applyViewOnlyClass(): void {
@@ -778,6 +874,28 @@ export class Viewer {
     if (st) {
       const ds = desktopStateText(st);
       if (ds.warn || st.desktop === 'screensaver') items.push(h('span.vbadge.warn', null, svg(ds.icon), ds.text));
+    }
+    if (this.recorder?.active) {
+      items.push(
+        h(
+          'button.vbadge.rec',
+          { type: 'button', title: '녹화 멈추고 저장', onclick: () => this.recorder.stop() },
+          h('span.rec-dot'),
+          `녹화 중 ${this.recorder.elapsedText()}`,
+          h('span.rec-stop', null, '멈추기'),
+        ),
+      );
+    }
+    if (this.inputBlocked) {
+      items.push(
+        h(
+          'span.vbadge.blocked',
+          { title: this.hostInfo?.os === 'windows' ? '원격 PC 에서 Ctrl+Alt+Del 을 누르면 풀립니다' : '' },
+          svg(I.ban),
+          `원격 입력 차단 중${this.inputBlocked.by ? ` · ${this.inputBlocked.by}` : ''}`,
+          !this.viewOnly && h('button.vbadge-act', { type: 'button', onclick: () => this.action('unblockInput') }, '풀기'),
+        ),
+      );
     }
     this.badges.replaceChildren(...items);
   }

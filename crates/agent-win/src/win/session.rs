@@ -1,9 +1,10 @@
-//! 세션 관련: 콘솔 세션에 SYSTEM 프로세스 띄우기, Ctrl+Alt+Del(SendSAS), 콘솔 사용자 다운로드 폴더.
+//! 세션 관련: 콘솔 세션에 SYSTEM 프로세스 띄우기, Ctrl+Alt+Del(SendSAS), 콘솔 사용자 폴더(다운로드·홈 등),
+//! 콘솔 사용자 권한으로 창 없이 실행.
 
 use std::path::Path;
 
 use anyhow::{bail, Context};
-use windows::core::{s, w, PCWSTR, PWSTR};
+use windows::core::{s, w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TokenPrimary, TokenSessionId, TOKEN_ADJUST_DEFAULT,
@@ -20,7 +21,7 @@ use windows::Win32::System::Threading::{
     CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, ResumeThread, TerminateProcess,
     WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
 };
-use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Profile, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 use super::util::{wide, OwnedHandle};
 
@@ -206,10 +207,90 @@ pub fn console_download_dir() -> String {
 
 /// 현재 사용자(토큰 None) 또는 주어진 토큰 사용자의 다운로드 폴더
 pub fn known_downloads(token: Option<HANDLE>) -> Option<String> {
+    known_folder(&FOLDERID_Downloads, token)
+}
+
+fn known_folder(id: &GUID, token: Option<HANDLE>) -> Option<String> {
     unsafe {
-        let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, token).ok()?;
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, token).ok()?;
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         s.filter(|s| !s.is_empty())
+    }
+}
+
+/// 현재 사용자(토큰 None) 또는 주어진 토큰 사용자의 홈·바탕 화면·문서·다운로드
+pub fn user_dirs_for(token: Option<HANDLE>, user: String) -> Option<taildesk_proto::UserDirs> {
+    let home = known_folder(&FOLDERID_Profile, token)?;
+    let get = |id: &GUID| known_folder(id, token).unwrap_or_default();
+    Some(taildesk_proto::UserDirs { user, home, desktop: get(&FOLDERID_Desktop), documents: get(&FOLDERID_Documents), downloads: get(&FOLDERID_Downloads) })
+}
+
+/// 세션에 로그인한 사용자 이름
+fn session_user(session: u32) -> String {
+    use windows::Win32::System::RemoteDesktop::{WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SERVER_HANDLE};
+    unsafe {
+        let mut buf = PWSTR::null();
+        let mut n = 0u32;
+        if WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session, WTSUserName, &mut buf, &mut n).is_err() || buf.is_null() {
+            return String::new();
+        }
+        let s = buf.to_string().unwrap_or_default();
+        WTSFreeMemory(buf.0 as *mut _);
+        s
+    }
+}
+
+/// 콘솔 사용자의 폴더들. 로그인한 사용자가 없으면 None.
+pub fn console_user_dirs() -> Option<taildesk_proto::UserDirs> {
+    let session = console_session()?;
+    unsafe {
+        let mut tok = HANDLE::default();
+        WTSQueryUserToken(session, &mut tok).ok()?;
+        let tok = OwnedHandle(tok);
+        user_dirs_for(Some(tok.raw()), session_user(session))
+    }
+}
+
+/// 콘솔 사용자 토큰으로 이 exe 를 **창 없이** 실행 (휴지통·화면 잠그기용). job 에 넣어 서비스와 함께 정리된다.
+/// 호출자는 LocalSystem 이어야 한다.
+pub fn spawn_console_user_hidden(exe: &Path, args: &str) -> anyhow::Result<Child> {
+    use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+    let session = console_session().context("콘솔 세션 없음")?;
+    unsafe {
+        let mut tok = HANDLE::default();
+        WTSQueryUserToken(session, &mut tok).context("WTSQueryUserToken — 로그인한 사용자 없음")?;
+        let tok = OwnedHandle(tok);
+        let mut env: *mut core::ffi::c_void = std::ptr::null_mut();
+        let _ = CreateEnvironmentBlock(&mut env, Some(tok.raw()), false);
+        let mut desktop = wide(r"winsta0\default");
+        let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(desktop.as_mut_ptr()), ..Default::default() };
+        let mut pi = PROCESS_INFORMATION::default();
+        let exe_s = exe.to_string_lossy().to_string();
+        let mut cmd = wide(&format!("\"{exe_s}\" {args}"));
+        let app = wide(&exe_s);
+        let cwd = exe.parent().map(|p| wide(&p.to_string_lossy())).unwrap_or_else(|| wide(r"C:\"));
+        let r = CreateProcessAsUserW(
+            Some(tok.raw()),
+            PCWSTR(app.as_ptr()),
+            Some(PWSTR(cmd.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            if env.is_null() { None } else { Some(env as *const _) },
+            PCWSTR(cwd.as_ptr()),
+            &si,
+            &mut pi,
+        );
+        if !env.is_null() {
+            let _ = DestroyEnvironmentBlock(env);
+        }
+        r.context("CreateProcessAsUserW(사용자, 창 없음)")?;
+        let process = OwnedHandle(pi.hProcess);
+        let thread = OwnedHandle(pi.hThread);
+        let job = kill_on_close_job().filter(|j| AssignProcessToJobObject(j.raw(), process.raw()).is_ok());
+        ResumeThread(thread.raw());
+        Ok(Child { pid: pi.dwProcessId, process, _job: job })
     }
 }

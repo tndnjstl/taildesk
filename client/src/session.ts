@@ -1,5 +1,5 @@
 // 연결 계층 (docs/PROTOCOL.md 1~2장).
-// WebSocket 시그널링 → RTCPeerConnection(에이전트가 offer) → 데이터채널 input/control/file + H.264 영상 (+ Opus 소리).
+// WebSocket 시그널링 → RTCPeerConnection(에이전트가 offer) → 데이터채널 input/control/file(+fs) + H.264 영상 (+ Opus 소리).
 // 끊기면 3초 뒤 재접속 (kicked 를 받았으면 재접속하지 않음). control 의 ping/pong 으로 RTT 측정.
 import { clientInfo } from './env';
 import { wsUrl } from './hosts';
@@ -41,6 +41,10 @@ export interface SessionHandlers {
   error?(msg: string): void;
   /** 연결을 정리하기 직전 (마지막 화면을 붙잡아 두는 용도) */
   closing?(): void;
+  /** fs 채널 메시지 (텍스트 = JSON, 바이너리 = id 머리 + 데이터) */
+  fs?(data: string | ArrayBuffer): void;
+  /** fs 채널 열림/닫힘 */
+  fsState?(open: boolean): void;
 }
 
 const RECONNECT_MS = 3000;
@@ -55,6 +59,8 @@ export class RemoteSession {
   input: RTCDataChannel | null = null;
   control: RTCDataChannel | null = null;
   file: RTCDataChannel | null = null;
+  /** 원격 파일 관리자 채널 (구 에이전트는 없음) */
+  fs: RTCDataChannel | null = null;
   /** 재접속 시도 횟수 (연결 성공 시 0) */
   attempts = 0;
   lastRtt = 0;
@@ -267,6 +273,20 @@ export class RemoteSession {
           this.h.control?.(msg);
         };
       } else if (dc.label === 'file') this.file = dc;
+      else if (dc.label === 'fs') {
+        this.fs = dc;
+        dc.onmessage = (m) => {
+          if (gen === this.gen) this.h.fs?.(m.data as string | ArrayBuffer);
+        };
+        dc.addEventListener('open', () => {
+          if (gen === this.gen) this.h.fsState?.(true);
+        });
+        dc.addEventListener('close', () => {
+          if (gen === this.gen) this.h.fsState?.(false);
+        });
+        if (dc.readyState === 'open') this.h.fsState?.(true);
+        return;
+      }
       dc.onopen = () => this.checkReady(gen);
       if (dc.readyState === 'open') this.checkReady(gen);
     };
@@ -333,14 +353,16 @@ export class RemoteSession {
     clearInterval(this.pingTimer);
     clearTimeout(this.disconnectTimer);
     this.pendingIce = [];
-    for (const dc of [this.input, this.control, this.file]) {
+    const hadFs = !!this.fs;
+    for (const dc of [this.input, this.control, this.file, this.fs]) {
       try {
         dc?.close();
       } catch {
         /* 무시 */
       }
     }
-    this.input = this.control = this.file = null;
+    this.input = this.control = this.file = this.fs = null;
+    if (hadFs) this.h.fsState?.(false);
     if (this.pc) {
       try {
         this.pc.close();

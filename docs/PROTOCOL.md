@@ -40,6 +40,7 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
 | `input` | ordered, reliable | 클라 → 에이전트 |
 | `control` | ordered, reliable | 양방향 |
 | `file` | ordered, reliable | 클라 → 에이전트 (텍스트 JSON + 바이너리) |
+| `fs` | ordered, reliable | 양방향 — 원격 파일 관리자·클립보드 이미지 (텍스트 JSON + 바이너리). 에이전트가 `features` 에 `"fs"` 를 알릴 때만 |
 
 ### 2.1 input (`proto::InputEvent`)
 
@@ -76,6 +77,10 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
 | `{"t":"notice","level":"info","text":"…"}` | 알림 |
 | `{"t":"fileStatus","id":"…","ok":true,"path":"C:\\Users\\mira\\Downloads\\a.zip","received":123}` | 파일 결과 |
 | `{"t":"pong","ts":123.4}` | ping 응답 (지연 측정) |
+| `{"t":"features","list":["fs","chat","actions","clipImage"]}` | 이 에이전트가 지원하는 추가 기능 (control 이 열린 직후 한 번). 없으면 구 에이전트 → 클라는 기존 file 패널만 |
+| `{"t":"chat","id":3,"from":"macbook(tndnjstl)","fromId":"s-…","text":"…","ts":1765…}` | 채팅. 모든 시청자에게 전달. `fromId:"local"` = 원격 PC 앞 사람의 답장. 접속 직후 최근 6시간 기록(최대 50개)도 보낸다 |
+| `{"t":"clipImage","seq":1,"size":12345,"width":800,"height":600}` | 원격 클립보드에 이미지가 생김(텍스트 없이 이미지만). 받으려면 fs 채널 `clipImage{seq}` |
+| `{"t":"inputBlocked","on":true,"by":"macbook(tndnjstl)"}` | 원격 PC 입력 차단 상태 (접속 직후에도 켜져 있으면 보냄). 조작 가능한 시청자가 모두 나가면 저절로 풀림 |
 
 클라 → 에이전트 (`proto::ClientControl`):
 
@@ -89,13 +94,49 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
 | `{"t":"kick","id":"s-…"}` | 세션 끊기 |
 | `{"t":"viewOnly","on":true}` | 내 세션 보기 전용 |
 | `{"t":"ping","ts":123.4}` | |
+| `{"t":"chat","text":"…"}` | 채팅 보내기 (최대 2000자, 제어 문자 제거) |
+| `{"t":"action","action":"lockScreen"\|"blockInput"\|"unblockInput"\|"restartAgent"}` | 원격 동작 (보기 전용 세션은 거절). 결과는 `notice`. 재시작이 받아들여지면 모두에게 경고 notice 뒤, 종료 때 `kicked` 대신 시그널링 `error` 로 끊어 클라가 저절로 다시 붙는다 |
 
 ### 2.3 file
 
-1. 텍스트 `{"t":"begin","id":"f1","name":"a.zip","size":12345}`
+1. 텍스트 `{"t":"begin","id":"f1","name":"a.zip","size":12345,"dir":"C:\\Users\\mira\\Desktop"}` (`dir` 생략 = 다운로드 폴더. 있으면 원격 파일 관리자의 현재 폴더 — 절대 경로, 폴더가 아니면 fileStatus 오류)
 2. 바이너리 메시지 여러 개 (각 ≤ 60KiB = 61440 바이트 권장. 에이전트는 데이터채널을 detach 해서 메시지 하나 256KiB 까지 받으므로 64KiB 도 괜찮다 — 예전 webrtc-rs 기본 수신 버퍼 65535 바이트에서는 64KiB 메시지가 채널을 닫았다. 에이전트 SDP 에 `a=max-message-size` 가 없으므로 브라우저는 64KiB 까지만 보낸다). `bufferedAmount` 가 1MiB 넘으면 `bufferedamountlow` 기다리기.
 3. 텍스트 `{"t":"end","id":"f1"}` (취소는 `{"t":"cancel","id":"f1"}`)
-4. 결과는 control 의 `fileStatus`. 저장 위치 = 원격 PC 콘솔 사용자의 다운로드 폴더(이름 겹치면 ` (1)`).
+4. 결과는 control 의 `fileStatus`. 저장 위치 = `dir` 또는 원격 PC 콘솔 사용자의 다운로드 폴더(이름 겹치면 ` (1)`).
+
+### 2.4 fs (원격 파일 관리자, `proto::fs`)
+
+- 텍스트 = JSON 요청(`FsRequest`)/응답(`FsResponse`). 모든 요청에 클라가 정한 `id`(u32), 응답에 같은 `id`.
+- 바이너리 = **4바이트 빅엔디언 id + 데이터** (전체 ≤ 60KiB, `FS_CHUNK` = 61440). 내려받기 데이터(에이전트→클라)와
+  클립보드 이미지 올리기(클라→에이전트)에 쓴다.
+- 경로는 원격 PC 의 절대 경로 문자열(윈도우 `C:\…`, 맥 `/…`). `.`/`..` 는 글자 그대로 정리하고, 상대 경로는 `invalid`.
+- 보기 전용 세션은 `places`·`list`·`download`·`clipImage` 만. 바꾸는 요청엔 `error{code:"viewOnly"}`.
+
+요청 (클라 → 에이전트):
+
+| 메시지 | 뜻 |
+|---|---|
+| `{"t":"places","id":1}` | 빠른 위치·드라이브 |
+| `{"t":"list","id":2,"path":"C:\\Users\\mira"}` | 폴더 목록 (최대 5만 개, 폴더 먼저 이름순) |
+| `{"t":"mkdir","id":3,"dir":"…","name":"새 폴더"}` | 새 폴더 |
+| `{"t":"rename","id":4,"path":"…","name":"새 이름.txt"}` | 이름 바꾸기 (같은 폴더 안) |
+| `{"t":"delete","id":5,"paths":["…"],"trash":true}` | 삭제. `trash` = 원격 사용자 휴지통(실패하면 `trashUnavailable` → 클라가 영구 삭제를 다시 확인). 최상위·홈과 그 위·시스템 폴더는 `denied` |
+| `{"t":"download","id":6,"paths":["…"],"zipName":"묶음.zip"}` | 내려받기. 파일 하나면 그대로, 폴더나 여러 개면 zip 스트리밍(STORE, 링크 폴더는 따라가지 않음). 세션마다 하나씩 차례로 |
+| `{"t":"ack","id":6,"received":1048576}` | 받은 바이트 (내려받기 흐름 제어). 에이전트는 `received + 8MiB`(`FS_WINDOW`) 넘게 앞서 보내지 않는다 → 클라는 1MiB 마다 ack |
+| `{"t":"cancel","id":6}` | 내려받기·이미지 올리기 취소 → `error{code:"canceled"}` |
+| `{"t":"clipImage","id":7,"seq":1}` | 원격 클립보드 이미지 받기 (control `clipImage` 의 seq. 바뀌었으면 `notFound`) — 내려받기와 같은 흐름 |
+| `{"t":"putClipImage","id":8,"size":12345}` | 원격 클립보드에 PNG 넣기. 뒤이어 바이너리(id 8) 로 PNG 를 size 만큼 → `ok`. 최대 20MB |
+
+응답 (에이전트 → 클라):
+
+| 메시지 | 뜻 |
+|---|---|
+| `{"t":"places","id":1,"sep":"\\","home":"C:\\Users\\mira","user":"mira","places":[FsPlace],"roots":[FsPlace]}` | FsPlace = `{"name":"문서","path":"…","kind":"home"\|"desktop"\|"documents"\|"downloads"\|"drive"\|"volume"\|"root"}`. 홈은 **원격 PC 콘솔 사용자**의 것(윈도우 서비스는 SYSTEM 이라 따로 물어 본다) |
+| `{"t":"list","id":2,"path":"…","parent":"…","entries":[FsEntry],"done":true,"truncated":true}` | 크면 여러 조각(`done:false` … `done:true`). FsEntry = `{"name":"a.txt","dir":false,"size":123,"mtime":1765…(ms),"link":true,"hidden":true}` (link·hidden 은 참일 때만) |
+| `{"t":"ok","id":3,"path":"…","message":"…"}` | 성공 (`path` = 만든·바뀐 경로) |
+| `{"t":"error","id":3,"message":"…","code":"notFound"\|"exists"\|"denied"\|"trashUnavailable"\|"canceled"\|"viewOnly"\|"invalid"}` | 실패 (code 없을 수 있음) |
+| `{"t":"dlBegin","id":6,"name":"a.txt","size":123,"total":123,"zip":false,"files":1,"mime":"image/png"}` | 내려받기 시작. zip 이면 `size` 없음(`total` = 원본 합계, 진행률용) |
+| `{"t":"dlEnd","id":6,"size":123,"skipped":["…"]}` | 끝. `skipped` = 읽지 못해 건너뛴 항목(zip 안에 `TailDesk-건너뛴-항목.txt` 로도 남김) |
 
 ## 3. 공통 객체
 

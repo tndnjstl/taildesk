@@ -1634,9 +1634,770 @@ body.softbar-on .toasts {
   pointer-events: none;
 }
 
+/* ── 원격 파일 관리자·채팅 (옆 패널) ───────────────────── */
+
+.fm-crumb,
+.fm-col,
+.vbadge-act {
+  border: none;
+  background: none;
+  margin: 0;
+}
+
+.side-panel {
+  position: absolute;
+  z-index: 22;
+  top: calc(64px + env(safe-area-inset-top));
+  right: max(10px, env(safe-area-inset-right));
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100% - 84px - var(--softbar-h) - var(--kb-offset));
+  border-radius: 16px;
+  background: rgba(20, 24, 32, 0.98);
+  border: 1px solid var(--line2);
+  box-shadow: var(--shadow);
+  user-select: text;
+  -webkit-user-select: text;
+  touch-action: pan-y;
+  overflow: hidden;
+}
+
+.side-panel[hidden] {
+  display: none;
+}
+
+.fm-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 10px 6px 14px;
+  flex: none;
+}
+
+.fm-head > .ic {
+  color: var(--accent);
+}
+
+.fm-head h3 {
+  flex: 1;
+  margin: 0;
+  font-size: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fm-sub {
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 13px;
+}
+
+.icon-btn.on {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.side-panel.fm {
+  width: min(780px, calc(100vw - 20px));
+  height: calc(100% - 84px - var(--softbar-h) - var(--kb-offset));
+}
+
+.side-panel.fm.drop {
+  border-color: var(--accent);
+  box-shadow:
+    0 0 0 3px var(--accent-soft),
+    var(--shadow);
+}
+
+.fm-places {
+  display: flex;
+  gap: 6px;
+  padding: 0 12px 8px;
+  overflow-x: auto;
+  flex: none;
+  scrollbar-width: none;
+}
+
+.fm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 99px;
+  border: 1px solid var(--line2);
+  background: var(--bg2);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.fm-chip .ic {
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+}
+
+.fm-chip:hover {
+  border-color: #3b4458;
+}
+
+.fm-chip.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: #fff;
+}
+
+.fm-chip.on .ic {
+  color: var(--accent);
+}
+
+.fm-chip-sep {
+  width: 1px;
+  flex: none;
+  margin: 4px 2px;
+  background: var(--line2);
+}
+
+.fm-path {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px 8px;
+  flex: none;
+}
+
+.fm-crumbs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 6px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg2);
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+  cursor: text;
+}
+
+.fm-crumb {
+  flex: none;
+  padding: 3px 6px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fm-crumb:hover {
+  background: #232a37;
+  color: var(--text);
+}
+
+.fm-crumb.cur {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.fm-crumb-sep {
+  flex: none;
+  color: var(--dim);
+  font-size: 13px;
+}
+
+.fm-pathinput {
+  flex: 1;
+  height: 34px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+
+.fm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px 8px;
+  flex: none;
+}
+
+.fm-actions .btn.fm-del:not(:disabled) {
+  color: #ff9c9c;
+}
+
+.fm-grow {
+  flex: 1;
+}
+
+.fm-filter {
+  width: 170px;
+  height: 32px;
+  font-size: 13px;
+}
+
+.fm-ro {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.fm-ro .ic {
+  width: 14px;
+  height: 14px;
+}
+
+.fm-table {
+  flex: 1;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.fm-row {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) 90px 128px;
+  align-items: center;
+  min-height: 34px;
+  padding: 0 8px 0 4px;
+  font-size: 13.5px;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.fm-headrow {
+  flex: none;
+  min-height: 32px;
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.fm-col {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  cursor: pointer;
+  text-align: left;
+}
+
+.fm-col:hover {
+  color: var(--text);
+}
+
+.fm-col.on {
+  color: var(--text);
+}
+
+.fm-col.c-size,
+.fm-col.c-time {
+  justify-content: flex-end;
+}
+
+.fm-arrow {
+  font-size: 9px;
+}
+
+.fm-list {
+  flex: 1;
+  overflow: auto;
+  outline: none;
+  touch-action: pan-y;
+}
+
+.fm-list.loading {
+  opacity: 0.55;
+}
+
+.fm-list .fm-row:hover {
+  background: #1a1f2a;
+}
+
+.fm-list .fm-row.sel {
+  background: var(--accent-soft);
+}
+
+.fm-row.hid {
+  opacity: 0.6;
+}
+
+.fm-cell {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fm-cell.c-check {
+  display: grid;
+  place-items: center;
+}
+
+.fm-check {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.fm-cell.c-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px;
+}
+
+.fm-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fm-row.dir .fm-name {
+  font-weight: 600;
+}
+
+.fm-ic-dir {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: #e9b949;
+}
+
+.fm-ic-file {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--muted);
+}
+
+.fm-ic-link {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  color: var(--dim);
+}
+
+.fm-cell.c-size,
+.fm-cell.c-time {
+  text-align: right;
+  padding-right: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.fm-empty {
+  padding: 36px 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+
+.fm-more {
+  display: flex;
+  margin: 10px auto;
+}
+
+.fm-status {
+  flex: none;
+  padding: 6px 14px;
+  color: var(--muted);
+  font-size: 12px;
+  min-height: 28px;
+}
+
+.fm-transfers {
+  flex: none;
+  max-height: 34%;
+  overflow: auto;
+  padding: 0 14px 10px;
+  border-top: 1px solid var(--line);
+}
+
+.fm-transfers[hidden] {
+  display: none;
+}
+
+.fm-transfers .upload:first-of-type {
+  border-top: none;
+  margin-top: 0;
+}
+
+.fm-tr-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 0 2px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.upload.canceled .up-ic {
+  color: var(--dim);
+}
+
+/* 넓은 화면: 파일 관리자가 열려 있으면 채팅은 그 왼쪽에 */
+@media (min-width: 1240px) {
+  .viewer.fm-open .side-panel.chat {
+    right: calc(min(780px, 100vw - 20px) + 20px);
+  }
+}
+
+/* 채팅 */
+.side-panel.chat {
+  width: min(380px, calc(100vw - 20px));
+  height: min(560px, calc(100% - 84px - var(--softbar-h) - var(--kb-offset)));
+}
+
+.chat-note {
+  padding: 0 14px;
+  margin-bottom: 6px;
+}
+
+.chat-list {
+  flex: 1;
+  overflow: auto;
+  padding: 6px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.chat-empty {
+  margin: auto;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.chat-day {
+  align-self: center;
+  margin: 6px 0 2px;
+  color: var(--dim);
+  font-size: 11.5px;
+}
+
+.chat-msg {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  max-width: 86%;
+}
+
+.chat-msg.me {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.chat-from {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 4px 2px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.chat-from .ic {
+  width: 13px;
+  height: 13px;
+}
+
+.chat-msg.local .chat-from {
+  color: var(--ok);
+}
+
+.chat-bubble {
+  padding: 7px 11px;
+  border-radius: 14px;
+  background: #222837;
+  font-size: 14px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.chat-msg.me .chat-bubble {
+  background: var(--accent-2);
+  color: #fff;
+}
+
+.chat-msg.local .chat-bubble {
+  background: rgba(53, 199, 125, 0.16);
+  border: 1px solid rgba(53, 199, 125, 0.35);
+}
+
+.chat-time {
+  margin: 2px 6px 0;
+  font-size: 10.5px;
+  color: var(--dim);
+}
+
+.chat-compose {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--line);
+  flex: none;
+}
+
+.chat-input {
+  flex: 1;
+  min-height: 38px;
+  max-height: 120px;
+  resize: none;
+  font-size: 14px;
+}
+
+.chat-compose .btn {
+  height: 38px;
+}
+
+/* 대화상자 */
+.modal.dialog {
+  width: min(440px, 100%);
+}
+
+.dlg-text {
+  margin: 0 0 12px;
+  white-space: pre-wrap;
+  color: var(--text);
+  font-size: 14px;
+}
+
+.dlg-label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  word-break: break-all;
+}
+
+.dlg-list {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg2);
+  border: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.dlg-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dlg-list li .ic {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  flex: none;
+}
+
+.dlg-list li.more {
+  color: var(--muted);
+}
+
+.dlg-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.btn.danger {
+  background: #c33f3f;
+  border-color: #c33f3f;
+  color: #fff;
+}
+
+.btn.danger:hover {
+  background: #d94a4a;
+}
+
+/* 원격 동작 패널 */
+.opt.act .opt-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.opt.act .opt-title .ic {
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+}
+
+.opt.act.on {
+  border-color: var(--warn);
+}
+
+.opt.act:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.panel-note.small {
+  margin-top: 8px;
+  font-size: 11.5px;
+}
+
+/* 클립보드 이미지 */
+.clip-img {
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg2);
+}
+
+.clip-img .row {
+  margin-top: 8px;
+}
+
+.clip-preview {
+  display: block;
+  max-width: 100%;
+  max-height: 220px;
+  margin: 0 auto;
+  border-radius: 6px;
+  background: repeating-conic-gradient(#2a2f3a 0 25%, #20242d 0 50%) 0 0 / 16px 16px;
+}
+
+.clip-ph {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* 녹화·입력 차단 배지 */
+.vbadge.rec,
+.vbadge.blocked {
+  pointer-events: auto;
+}
+
+.vbadge.rec {
+  color: #ffb3b3;
+  background: rgba(18, 21, 29, 0.85);
+  border: 1px solid rgba(239, 93, 93, 0.6);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.rec-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--bad);
+  animation: rec-blink 1.2s ease-in-out infinite;
+}
+
+.rec-stop {
+  margin-left: 2px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: rgba(239, 93, 93, 0.2);
+  font-size: 11.5px;
+}
+
+@keyframes rec-blink {
+  50% {
+    opacity: 0.25;
+  }
+}
+
+.vbadge.blocked {
+  color: var(--warn);
+  border-color: rgba(241, 181, 74, 0.5);
+}
+
+.vbadge-act {
+  padding: 1px 8px;
+  border-radius: 99px;
+  background: rgba(241, 181, 74, 0.18);
+  color: var(--warn);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.tb-btn.rec-on {
+  color: var(--bad);
+  background: rgba(239, 93, 93, 0.16);
+}
+
+.tb-btn[data-id='chat'] .tb-count {
+  background: var(--ok);
+  color: #04210f;
+}
+
 /* ── 반응형 ─────────────────────────────────────────────── */
 
 @media (max-width: 640px) {
+  .side-panel,
+  .side-panel.fm,
+  .side-panel.chat {
+    top: 0;
+    right: 0;
+    left: 0;
+    width: 100%;
+    height: calc(100% - var(--softbar-h) - var(--kb-offset));
+    max-height: none;
+    border-radius: 0;
+    border: none;
+    background: var(--bg2);
+    padding-top: env(safe-area-inset-top);
+    z-index: 40;
+  }
+  .fm-row {
+    grid-template-columns: 34px minmax(0, 1fr) 72px;
+    min-height: 44px;
+  }
+  .fm-row .c-time {
+    display: none;
+  }
+  .fm-actions .btn span {
+    display: none;
+  }
+  .fm-filter {
+    width: 120px;
+  }
   .dash {
     padding-left: 14px;
     padding-right: 14px;

@@ -5,13 +5,17 @@
 //!   한/영(Lang1)·한자(Lang2)·미디어·F13~F24·Pause·NumLock·PrintScreen 은 VK 로.
 //! - 텍스트: `KEYEVENTF_UNICODE` (UTF-16 단위, 서로게이트 쌍 그대로). 줄바꿈·탭은 Enter/Tab 키로.
 //! - `rel`: 눌려 있는 키·버튼을 모두 뗀다.
+//! - 원격 입력 차단(`BlockInput`): 같은 스레드의 SendInput 은 통과하므로 이 스레드에서 건다. 원격 PC 에서
+//!   Ctrl+Alt+Del 을 누르면 윈도우가 풀어 주는데 알림이 없으므로, 차단 중엔 0.5초마다 입력 데스크톱을 보고
+//!   Default 가 아니면(보안 화면·잠금·UAC) 풀린 것으로 보고 `InputBlocked{on:false}` 를 보낸다.
+//!   스레드가 끝날 때(헬퍼 종료)도 푼다.
 
 use std::collections::BTreeSet;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
-use taildesk_proto::{DisplayInfo, InputEvent};
+use taildesk_proto::{DesktopEvent, DisplayInfo, InputEvent};
 use windows::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
@@ -22,11 +26,65 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use super::desk::DeskTracker;
-use super::{displays, Shared};
+use super::{displays, EventTx, Shared};
 
 pub enum InputCmd {
     Event { display: u32, event: InputEvent },
+    /// 원격 PC 의 키보드·마우스 막기/풀기 (결과는 ActionResult{req})
+    Block { req: u64, on: bool },
     Quit,
+}
+
+/// BlockInput 상태
+struct Blocker {
+    events: EventTx,
+    on: bool,
+}
+
+impl Blocker {
+    fn set(&mut self, desk: &mut DeskTracker, req: u64, on: bool) {
+        desk.check();
+        let r = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::BlockInput(on) };
+        let result = match r {
+            Ok(()) => {
+                self.on = on;
+                tracing::info!("입력 차단 {}", if on { "켬" } else { "끔" });
+                Ok(if on {
+                    "원격 PC 의 키보드·마우스를 막았습니다 (원격 PC 에서 Ctrl+Alt+Del 을 누르면 풀립니다)".to_string()
+                } else {
+                    "원격 PC 의 입력 차단을 풀었습니다".to_string()
+                })
+            }
+            Err(e) => Err(format!("입력 차단을 {} 못했습니다: {e}", if on { "걸지" } else { "풀지" })),
+        };
+        let _ = self.events.send(DesktopEvent::ActionResult { req, result });
+    }
+
+    /// 차단 중 입력 데스크톱이 바뀌었으면(Ctrl+Alt+Del 등) 풀린 것으로 처리
+    fn check(&mut self) {
+        if !self.on {
+            return;
+        }
+        let name = super::desk::input_desktop_name().unwrap_or_default();
+        if name.eq_ignore_ascii_case("default") {
+            return;
+        }
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::BlockInput(false);
+        }
+        self.on = false;
+        tracing::info!("입력 데스크톱이 {name} 로 바뀌어 입력 차단 해제");
+        let _ = self.events.send(DesktopEvent::InputBlocked { on: false, reason: "원격 PC 에서 Ctrl+Alt+Del(또는 보안 화면)".into() });
+    }
+
+    fn release(&mut self) {
+        if self.on {
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::BlockInput(false);
+            }
+            self.on = false;
+        }
+    }
 }
 
 /// 키 하나를 어떻게 넣을지
@@ -393,18 +451,35 @@ impl Injector {
     }
 }
 
-pub fn spawn(shared: Arc<Shared>, rx: Receiver<InputCmd>) -> std::thread::JoinHandle<()> {
+pub fn spawn(shared: Arc<Shared>, rx: Receiver<InputCmd>, events: EventTx) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("input".into())
         .spawn(move || {
             let mut inj = Injector { shared, desk: DeskTracker::new(), keys: BTreeSet::new(), buttons: [false; 5] };
+            let mut block = Blocker { events, on: false };
             inj.desk.check();
-            while let Ok(cmd) = rx.recv() {
+            loop {
+                let cmd = if block.on {
+                    match rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(c) => Some(c),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(c) => Some(c),
+                        Err(_) => break,
+                    }
+                };
+                block.check();
                 match cmd {
-                    InputCmd::Event { display, event } => inj.handle(display, event),
-                    InputCmd::Quit => break,
+                    Some(InputCmd::Event { display, event }) => inj.handle(display, event),
+                    Some(InputCmd::Block { req, on }) => block.set(&mut inj.desk, req, on),
+                    Some(InputCmd::Quit) => break,
+                    None => {}
                 }
             }
+            block.release();
             inj.release_all();
         })
         .expect("input thread")

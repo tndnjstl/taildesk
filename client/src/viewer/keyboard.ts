@@ -48,7 +48,7 @@ export class DesktopKeyboard {
     if (this.v.softkeys.imeFocused()) return false; // 모바일 입력칸은 SoftKeys 가 처리
     const t = e.target;
     if (isTextField(t)) return false;
-    if (t instanceof Element && t.closest('.modal-wrap, .panel, .toolbar')) return false;
+    if (t instanceof Element && t.closest('.modal-wrap, .panel, .toolbar, .side-panel')) return false;
     const a = document.activeElement;
     return a === this.v.stage || a === document.body || a === null || a === this.v.el || this.v.el.contains(a);
   }

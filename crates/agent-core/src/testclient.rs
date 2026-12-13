@@ -17,7 +17,10 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use taildesk_media::audio::{level, OpusDecoder};
-use taildesk_proto::{AgentControl, AgentSignal, ClientControl, ClientInfo, ClientSignal, IceCandidate, InputEvent, MediaStatus, SessionInfo, SessionKind};
+use taildesk_proto::{
+    fs_frame, fs_unframe, AgentControl, AgentSignal, ClientControl, ClientInfo, ClientSignal, FsRequest, FsResponse, IceCandidate, InputEvent, MediaStatus,
+    SessionInfo, SessionKind,
+};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -68,6 +71,8 @@ pub struct Options {
     pub audio: bool,
     /// 인위적 영상 RTP 손실 (None = 주입 안 함)
     pub loss: Option<LossPlan>,
+    /// 연결되면 차례로 실행할 단계 (파일 관리자·채팅·원격 동작 시험). 다 끝나면 일찍 끝낸다
+    pub script: Vec<Step>,
 }
 
 /// 인위적 손실 계획: 시작 `start` 초 뒤부터 `secs` 초 동안(0 = 끝까지) 영상 RTP 를 `rate` 비율로 버린다.
@@ -79,6 +84,24 @@ pub struct LossPlan {
     pub secs: f64,
 }
 
+/// 시험 단계 ([`Options::script`])
+#[derive(Debug, Clone)]
+pub enum Step {
+    /// fs 요청을 보내고 그 id 의 마지막 응답(places·list done·ok·error·dlEnd)까지 기다림. 내려받기는 자동 ack
+    Fs(FsRequest),
+    /// fs 요청만 보냄 (기다리지 않음)
+    FsNoWait(FsRequest),
+    /// 앞서 보낸 id 의 마지막 응답 기다리기
+    Wait(u32),
+    /// 클립보드 이미지 올리기 (putClipImage + 바이너리) 후 응답 기다림
+    PutClipImage { id: u32, png: Vec<u8> },
+    /// control 메시지 보내기
+    Control(ClientControl),
+    /// file 채널로 올리기 → fileStatus 기다림
+    Upload(SendFile),
+    Sleep(u64),
+}
+
 /// 파일 보내기 시험
 #[derive(Debug, Clone)]
 pub struct SendFile {
@@ -86,6 +109,8 @@ pub struct SendFile {
     pub data: Vec<u8>,
     /// 바이너리 메시지 하나의 크기 (기본 proto::FILE_CHUNK)
     pub chunk: usize,
+    /// 저장할 원격 폴더 (없으면 다운로드 폴더)
+    pub dir: Option<String>,
 }
 
 impl Default for Options {
@@ -103,6 +128,7 @@ impl Default for Options {
             send_file: None,
             audio: false,
             loss: None,
+            script: Vec::new(),
         }
     }
 }
@@ -142,7 +168,148 @@ pub struct Report {
     pub injected_drops: u64,
     /// 받은 media 상태 (받은 시각 ms, 상태) — 자동 화질 목표 변화 기록
     pub media: Vec<(u64, MediaStatus)>,
+    /// 받은 fs 응답 (순서대로)
+    pub fs: Vec<FsResponse>,
+    /// 내려받은 데이터 (요청 id → 바이트)
+    pub downloads: BTreeMap<u32, Vec<u8>>,
+    /// script 를 끝까지 실행함
+    pub script_done: bool,
 }
+
+impl Report {
+    /// fs 응답 중 이 id 의 마지막 것
+    pub fn fs_final(&self, id: u32) -> Option<&FsResponse> {
+        self.fs.iter().rev().find(|r| fs_id(r) == id)
+    }
+}
+
+fn fs_id(r: &FsResponse) -> u32 {
+    match r {
+        FsResponse::Places { id, .. }
+        | FsResponse::List { id, .. }
+        | FsResponse::Ok { id, .. }
+        | FsResponse::Error { id, .. }
+        | FsResponse::DlBegin { id, .. }
+        | FsResponse::DlEnd { id, .. } => *id,
+    }
+}
+
+fn fs_is_final(r: &FsResponse) -> bool {
+    match r {
+        FsResponse::List { done, .. } => *done,
+        FsResponse::DlBegin { .. } => false,
+        _ => true,
+    }
+}
+
+fn req_id(r: &FsRequest) -> u32 {
+    match r {
+        FsRequest::Places { id }
+        | FsRequest::List { id, .. }
+        | FsRequest::Mkdir { id, .. }
+        | FsRequest::Rename { id, .. }
+        | FsRequest::Delete { id, .. }
+        | FsRequest::Download { id, .. }
+        | FsRequest::Ack { id, .. }
+        | FsRequest::Cancel { id }
+        | FsRequest::ClipImage { id, .. }
+        | FsRequest::PutClipImage { id, .. } => *id,
+    }
+}
+
+enum ScriptIn {
+    Fs(bool, Bytes),
+    FileStatus,
+}
+
+struct Script {
+    fs: Arc<RTCDataChannel>,
+    control: Arc<RTCDataChannel>,
+    file: Arc<RTCDataChannel>,
+    rx: mpsc::UnboundedReceiver<ScriptIn>,
+    rep: Shared,
+    /// 내려받기 id → 받은 바이트 (ack 용)
+    got: BTreeMap<u32, u64>,
+    acked: BTreeMap<u32, u64>,
+}
+
+impl Script {
+    async fn send_fs(&self, r: &FsRequest) -> anyhow::Result<()> {
+        self.fs.send_text(serde_json::to_string(r)?).await?;
+        Ok(())
+    }
+
+    /// id 의 마지막 응답까지 받기 (그사이 다른 id 응답·데이터도 기록)
+    async fn wait(&mut self, id: u32) -> anyhow::Result<()> {
+        loop {
+            let m = tokio::time::timeout(Duration::from_secs(60), self.rx.recv()).await.map_err(|_| anyhow::anyhow!("fs 응답 {id} 시간 초과"))?;
+            let Some(m) = m else { anyhow::bail!("채널 닫힘") };
+            let ScriptIn::Fs(is_text, data) = m else { continue };
+            if is_text {
+                let r: FsResponse = serde_json::from_slice(&data)?;
+                let rid = fs_id(&r);
+                let fin = fs_is_final(&r);
+                {
+                    let mut rep = lock(&self.rep);
+                    if matches!(r, FsResponse::DlBegin { .. }) {
+                        rep.downloads.insert(rid, Vec::new());
+                    }
+                    rep.fs.push(r);
+                }
+                if rid == id && fin {
+                    return Ok(());
+                }
+            } else if let Some((did, chunk)) = fs_unframe(&data) {
+                lock(&self.rep).downloads.entry(did).or_default().extend_from_slice(chunk);
+                let g = self.got.entry(did).or_default();
+                *g += chunk.len() as u64;
+                let g = *g;
+                let a = self.acked.entry(did).or_default();
+                if g - *a >= 1 << 20 {
+                    *a = g;
+                    self.send_fs(&FsRequest::Ack { id: did, received: g }).await?;
+                }
+            }
+        }
+    }
+
+    async fn run(&mut self, steps: Vec<Step>) -> anyhow::Result<()> {
+        for step in steps {
+            match step {
+                Step::Fs(r) => {
+                    let id = req_id(&r);
+                    self.send_fs(&r).await?;
+                    self.wait(id).await?;
+                }
+                Step::FsNoWait(r) => self.send_fs(&r).await?,
+                Step::Wait(id) => self.wait(id).await?,
+                Step::PutClipImage { id, png } => {
+                    self.send_fs(&FsRequest::PutClipImage { id, size: png.len() as u64 }).await?;
+                    for c in png.chunks(taildesk_proto::FS_CHUNK - 4) {
+                        self.fs.send(&Bytes::from(fs_frame(id, c))).await?;
+                    }
+                    self.wait(id).await?;
+                }
+                Step::Control(c) => {
+                    self.control.send_text(serde_json::to_string(&c)?).await?;
+                }
+                Step::Upload(f) => {
+                    send_file(self.file.clone(), f, self.rep.clone()).await;
+                    loop {
+                        match tokio::time::timeout(Duration::from_secs(60), self.rx.recv()).await {
+                            Ok(Some(ScriptIn::FileStatus)) => break,
+                            Ok(Some(_)) => continue,
+                            _ => anyhow::bail!("fileStatus 를 받지 못함"),
+                        }
+                    }
+                }
+                Step::Sleep(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+            }
+        }
+        Ok(())
+    }
+}
+
 
 /// 받은 소리 통계
 #[derive(Debug, Clone, Default)]
@@ -200,6 +367,7 @@ enum Ev {
     Dc(Arc<RTCDataChannel>),
     DcOpen(String),
     Ctl(AgentControl),
+    Fs(bool, Bytes),
 }
 
 type Shared = Arc<Mutex<Report>>;
@@ -421,7 +589,7 @@ async fn send_dc(dc: &Option<Arc<RTCDataChannel>>, json: String) -> bool {
 async fn send_file(dc: Arc<RTCDataChannel>, f: SendFile, rep: Shared) {
     let r = async {
         let id = "f1".to_string();
-        let begin = taildesk_proto::FileControl::Begin { id: id.clone(), name: f.name.clone(), size: f.data.len() as u64 };
+        let begin = taildesk_proto::FileControl::Begin { id: id.clone(), name: f.name.clone(), size: f.data.len() as u64, dir: f.dir.clone() };
         dc.send_text(serde_json::to_string(&begin)?).await?;
         for c in f.data.chunks(f.chunk.max(1)) {
             while dc.buffered_amount().await > 1 << 20 {
@@ -524,6 +692,13 @@ pub async fn run(opts: Options) -> anyhow::Result<Report> {
                 let _ = t2.send(Ev::DcOpen(l2));
                 Box::pin(async {})
             }));
+            if label == taildesk_proto::DC_FS {
+                let t4 = tx.clone();
+                dc.on_message(Box::new(move |m: DataChannelMessage| {
+                    let _ = t4.send(Ev::Fs(m.is_string, m.data));
+                    Box::pin(async {})
+                }));
+            }
             if label == taildesk_proto::DC_CONTROL {
                 let t3 = tx.clone();
                 dc.on_message(Box::new(move |m: DataChannelMessage| {
@@ -564,6 +739,9 @@ pub async fn run(opts: Options) -> anyhow::Result<Report> {
     let mut input: Option<Arc<RTCDataChannel>> = None;
     let mut file: Option<Arc<RTCDataChannel>> = None;
     let mut file_started = false;
+    let mut fs: Option<Arc<RTCDataChannel>> = None;
+    let mut script_tx: Option<mpsc::UnboundedSender<ScriptIn>> = None;
+    let mut script_steps = Some(opts.script.clone()).filter(|s| !s.is_empty());
     let mut control: Option<Arc<RTCDataChannel>> = None;
     let mut open: Vec<String> = Vec::new();
     let mut remote_set = false;
@@ -580,6 +758,9 @@ pub async fn run(opts: Options) -> anyhow::Result<Report> {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
             _ = tick.tick() => {
+                if !opts.script.is_empty() && lock(&rep).script_done {
+                    break;
+                }
                 if let Some(n) = opts.stop_after_frames {
                     if lock(&rep).frames >= n {
                         break;
@@ -687,10 +868,19 @@ pub async fn run(opts: Options) -> anyhow::Result<Report> {
                         taildesk_proto::DC_CONTROL => control = Some(dc),
                         taildesk_proto::DC_INPUT => input = Some(dc),
                         taildesk_proto::DC_FILE => file = Some(dc),
+                        taildesk_proto::DC_FS => fs = Some(dc),
                         _ => {}
                     },
                     Ev::DcOpen(l) => open.push(l),
+                    Ev::Fs(is_text, data) => {
+                        if let Some(t) = &script_tx {
+                            let _ = t.send(ScriptIn::Fs(is_text, data));
+                        }
+                    }
                     Ev::Ctl(c) => {
+                        if let (Some(t), AgentControl::FileStatus { .. }) = (&script_tx, &c) {
+                            let _ = t.send(ScriptIn::FileStatus);
+                        }
                         let kind = kind_of(&c);
                         if opts.verbose && kind != "cpos" {
                             let mut s = serde_json::to_string(&c).unwrap_or_default();
@@ -733,6 +923,24 @@ pub async fn run(opts: Options) -> anyhow::Result<Report> {
                 if opts.input_test && !input_started && connected && open.iter().any(|l| l == taildesk_proto::DC_INPUT) && open.iter().any(|l| l == taildesk_proto::DC_CONTROL) {
                     input_started = true;
                     tokio::spawn(input_test(input.clone(), control.clone(), rep.clone()));
+                }
+                let all_open = [taildesk_proto::DC_CONTROL, taildesk_proto::DC_FILE, taildesk_proto::DC_FS].iter().all(|l| open.iter().any(|o| o == l));
+                if connected && all_open && script_steps.is_some() {
+                    if let (Some(f), Some(c), Some(fl)) = (fs.clone(), control.clone(), file.clone()) {
+                        let (stx, srx) = mpsc::unbounded_channel();
+                        script_tx = Some(stx);
+                        let steps = script_steps.take().unwrap();
+                        let rep2 = rep.clone();
+                        tokio::spawn(async move {
+                            let mut sc = Script { fs: f, control: c, file: fl, rx: srx, rep: rep2.clone(), got: BTreeMap::new(), acked: BTreeMap::new() };
+                            let r = sc.run(steps).await;
+                            let mut rep = lock(&rep2);
+                            if let Err(e) = r {
+                                rep.errors.push(format!("script: {e}"));
+                            }
+                            rep.script_done = true;
+                        });
+                    }
                 }
                 if let (Some(f), false, true) = (&opts.send_file, file_started, connected) {
                     if let Some(dc) = file.clone().filter(|_| open.iter().any(|l| l == taildesk_proto::DC_FILE)) {

@@ -2553,6 +2553,7 @@ dependencies = [
  "base64",
  "bytes",
  "clap",
+ "crc32fast",
  "futures",
  "mime_guess",
  "rust-embed",
@@ -2602,6 +2603,7 @@ name = "taildesk-agent-win"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "image",
  "serde",
  "taildesk-agent-core",
  "taildesk-media",
