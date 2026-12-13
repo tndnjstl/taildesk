@@ -18,6 +18,7 @@ pub fn run(cmd: &str, args: &Args) -> i32 {
         "displays" => displays(),
         "shot" => shot(args),
         "stream-test" => stream_test(args),
+        "enc-bench" => enc_bench(args),
         "banner-test" => banner_test(args),
         "cursor-test" => cursor_test(args),
         "clip-test" => clip_test(),
@@ -106,6 +107,21 @@ fn stream_test(args: &Args) -> Result<(), String> {
     }
     let cap = capture::spawn(sh.clone(), stats.clone());
     let _ = cap.send(CapMsg::SetEncoding(p));
+    // (media) --audio: 시스템 소리도 같이 (패킷 수·레벨만 잰다, 저장 안 함)
+    let tone = args.flag("--tone");
+    if tone {
+        // 이 프로세스가 낼 시험음도 잡도록
+        crate::sckaudio::INCLUDE_SELF.store(true, Ordering::Relaxed);
+    }
+    let audio = (args.flag("--audio") || tone).then(|| {
+        let a = crate::sckaudio::spawn(sh.clone());
+        let _ = a.send(crate::sckaudio::AudMsg::Set(true));
+        a
+    });
+    let mut opus = audio.as_ref().and_then(|_| taildesk_media::audio::OpusDecoder::new().ok());
+    let (mut apkts, mut abytes, mut apeak, mut arms_sum, mut aloud) = (0u64, 0u64, 0f32, 0f64, 0u64);
+    // --tone: 들리지 않을 만큼 작게(-76 dBFS) 440Hz 를 이 프로세스에서 재생 → 캡처 레벨로 확인 (파일 없음)
+    let tone_player = tone.then(|| TonePlayer::start(secs));
     let cpu0 = cpu_seconds();
     let t0 = Instant::now();
     let _ = cap.send(CapMsg::Start);
@@ -144,6 +160,16 @@ fn stream_test(args: &Args) -> Result<(), String> {
                 dims = (width, height);
             }
             Ok(DesktopEvent::State(s)) => state_capturing = s.capturing,
+            Ok(DesktopEvent::Audio { data, .. }) => {
+                apkts += 1;
+                abytes += data.len() as u64;
+                if let Some(Ok(pcm)) = opus.as_mut().map(|d| d.decode(&data)) {
+                    let (pk, rms) = taildesk_media::audio::level(pcm);
+                    apeak = apeak.max(pk);
+                    arms_sum += rms as f64;
+                    aloud += (rms > 0.001) as u64;
+                }
+            }
             Ok(DesktopEvent::Log { msg, .. }) => errors.push(msg),
             Ok(_) => {}
             Err(_) => std::thread::sleep(Duration::from_millis(2)),
@@ -152,12 +178,16 @@ fn stream_test(args: &Args) -> Result<(), String> {
     let wall = t0.elapsed().as_secs_f64();
     let cpu = cpu_seconds() - cpu0;
     let _ = cap.send(CapMsg::Stop);
+    if let Some(a) = &audio {
+        let _ = a.send(crate::sckaudio::AudMsg::Set(false));
+    }
+    drop(tone_player);
     std::thread::sleep(Duration::from_millis(300));
     let st = stats.lock().unwrap().clone();
     if frames == 0 {
         return Err(format!("프레임 0개 (상태 capturing={state_capturing}) {}", errors.join(" / ")));
     }
-    println!("송출 {}x{} (요청 fps {}, scale {}, {} kbps)", dims.0, dims.1, p.fps, p.scale, p.bitrate / 1000);
+    println!("송출 {}x{} (요청 fps {}, scale {}, {} kbps), 인코더 {}", dims.0, dims.1, p.fps, p.scale, p.bitrate / 1000, st.encoder);
     println!(
         "{:.1}초: 캡처 {}장 → 인코딩 {}장 ({:.1} fps), 키프레임 {}개, 평균 {:.1} KB/장, {:.0} kbps",
         wall,
@@ -176,6 +206,16 @@ fn stream_test(args: &Args) -> Result<(), String> {
         cpu / wall * 100.0
     );
     println!("중간 키프레임 요청 → IDR: {}", if kf_seen_after { "받음" } else { "못 받음" });
+    if audio.is_some() {
+        let db = taildesk_media::audio::dbfs;
+        println!(
+            "소리: Opus 패킷 {apkts} ({:.1}/초, {:.0} kbps), 최대 {:.1} dBFS, 평균 RMS {:.1} dBFS, 소리 있는 프레임 {aloud}",
+            apkts as f64 / wall,
+            abytes as f64 * 8.0 / wall / 1000.0,
+            db(apeak),
+            db((arms_sum / apkts.max(1) as f64) as f32)
+        );
+    }
     if let Some(path) = dump {
         let (rgb, w, h) = decode_last(&stream_bytes)?;
         let mut bgra = vec![255u8; w * h * 4];
@@ -190,6 +230,140 @@ fn stream_test(args: &Args) -> Result<(), String> {
     }
     if let Some(a) = anim {
         a.close();
+    }
+    Ok(())
+}
+
+/// (media) 시험음: 메모리 WAV(440Hz) 를 NSSound 로 아주 작은 볼륨으로 재생
+struct TonePlayer(objc2::rc::Retained<objc2_app_kit::NSSound>);
+
+// NSSound 는 재생·정지만 한다 (스레드 안전)
+unsafe impl Send for TonePlayer {}
+
+impl TonePlayer {
+    /// 볼륨 0.0003 ≈ -70 dB → 사인파 진폭 0.5 기준 약 -76 dBFS (스피커로는 들리지 않음)
+    const VOLUME: f32 = 0.0003;
+
+    fn start(secs: f64) -> Option<Self> {
+        let rate = 48_000u32;
+        let frames = (rate as f64 * (secs + 1.0)) as usize;
+        let mut wav = Vec::with_capacity(44 + frames * 4);
+        let data_len = (frames * 4) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let v = (16384.0 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / rate as f64).sin()) as i16;
+            wav.extend_from_slice(&v.to_le_bytes());
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        let data = objc2_foundation::NSData::with_bytes(&wav);
+        let snd = objc2_app_kit::NSSound::initWithData(<objc2_app_kit::NSSound as objc2::AllocAnyThread>::alloc(), &data)?;
+        snd.setVolume(Self::VOLUME);
+        if !snd.play() {
+            println!("시험음 재생 실패");
+            return None;
+        }
+        println!("시험음: 440Hz, 볼륨 {} (약 -76 dBFS, 들리지 않음)", Self::VOLUME);
+        Some(Self(snd))
+    }
+}
+
+impl Drop for TonePlayer {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// (media) 인코더 벤치: 화면 없이 합성 NV12 프레임(IOSurface 픽셀 버퍼, SCK 와 같은 종류)을 fps 박자로 넣어
+/// 하드웨어(VideoToolbox, 복사 없음)와 소프트웨어(openh264, NV12→I420 복사 포함)의 CPU·fps 를 잰다.
+/// `enc-bench [--width W] [--height H] [--fps F] [--seconds N] [--bitrate B] [--encoder hw|sw|both]`
+fn enc_bench(args: &Args) -> Result<(), String> {
+    use taildesk_media::{EncoderSettings, H264Encoder};
+    let w = args.num::<usize>(&["--width"]).unwrap_or(2056) & !1;
+    let h = args.num::<usize>(&["--height"]).unwrap_or(1328) & !1;
+    let fps = args.num::<u32>(&["--fps"]).unwrap_or(30).clamp(1, 120);
+    let secs = args.num::<f64>(&["--seconds"]).unwrap_or(10.0);
+    let bitrate = args.num::<u32>(&["--bitrate"]).unwrap_or(8_000_000);
+    let which = args.value(&["--encoder"]).unwrap_or_else(|| "both".into());
+    // 움직이는 내용: 30장을 미리 만들어 돌려 쓴다 (만드는 비용은 재지 않음)
+    let n = 30;
+    let mut bufs = Vec::new();
+    for t in 0..n {
+        let mut y = vec![0u8; w * h];
+        for r in 0..h {
+            for c in 0..w {
+                // 글자처럼 촘촘한 무늬 + 흐르는 띠 (화면 스크롤 비슷하게)
+                let band = ((r + t * 7) / 24) % 2 == 0;
+                y[r * w + c] = if band { (((r * 3 + t * 5) ^ (c * 7)) & 0xff) as u8 } else { (235 - ((c + t * 11) % 200)) as u8 };
+            }
+        }
+        let uv: Vec<u8> = (0..w * h / 2).map(|i| 128u8.wrapping_add(((i / w + t) % 32) as u8)).collect();
+        bufs.push(crate::vtenc::nv12_pixel_buffer(w, h, &y, &uv).ok_or("픽셀 버퍼를 만들 수 없음")?);
+    }
+    let s = EncoderSettings { bitrate, fps };
+    let run = |hw: bool| -> Result<(), String> {
+        let mut vt = if hw { Some(crate::vtenc::VtEncoder::new(w, h, s).map_err(|e| e.to_string())?) } else { None };
+        let mut sw = H264Encoder::new(s);
+        let mut i420 = Vec::new();
+        let name = if hw { taildesk_media::VideoEncoder::name(vt.as_ref().unwrap()) } else { "openh264".into() };
+        let interval = Duration::from_secs_f64(1.0 / fps as f64);
+        let (mut frames, mut bytes, mut late, mut enc_us) = (0u64, 0u64, 0u64, 0u64);
+        let cpu0 = cpu_seconds();
+        let t0 = Instant::now();
+        let mut next = t0;
+        let epoch = Instant::now();
+        while t0.elapsed().as_secs_f64() < secs {
+            let now = Instant::now();
+            if now < next {
+                std::thread::sleep(next - now);
+            }
+            next += interval;
+            if Instant::now() > next {
+                late += 1; // 인코딩이 박자를 못 따라감
+                next = Instant::now();
+            }
+            let pb = &bufs[frames as usize % n];
+            let te = Instant::now();
+            let out = match vt.as_mut() {
+                Some(v) => v.encode_pixel_buffer(pb, epoch.elapsed().as_micros() as u64).map_err(|e| e.to_string())?,
+                None => {
+                    let (iw, ih) = unsafe { capture::pixel_buffer_to_i420(pb, &mut i420) }.ok_or("변환 실패")?;
+                    sw.encode_i420_ref(&i420, iw, ih).map_err(|e| e.to_string())?.into_iter().collect()
+                }
+            };
+            enc_us += te.elapsed().as_micros() as u64;
+            frames += 1;
+            bytes += out.iter().map(|f| f.data.len() as u64).sum::<u64>();
+        }
+        let wall = t0.elapsed().as_secs_f64();
+        let cpu = cpu_seconds() - cpu0;
+        println!(
+            "[{name}] {w}x{h} 목표 {fps} fps: {:.1} fps, CPU {:.0}% (코어 1개 = 100%), 프레임당 {:.1}ms(인코딩 호출) · CPU {:.1}ms, {:.0} kbps, 박자 놓침 {late}",
+            frames as f64 / wall,
+            cpu / wall * 100.0,
+            enc_us as f64 / frames.max(1) as f64 / 1000.0,
+            cpu * 1000.0 / frames.max(1) as f64,
+            bytes as f64 * 8.0 / wall / 1000.0
+        );
+        Ok(())
+    };
+    if which == "hw" || which == "both" {
+        if let Err(e) = run(true) {
+            println!("[하드웨어] 실패: {e}");
+        }
+    }
+    if which == "sw" || which == "both" {
+        run(false)?;
     }
     Ok(())
 }

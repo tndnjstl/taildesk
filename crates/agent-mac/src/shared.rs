@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::RwLock;
 use std::time::Instant;
 
-use taildesk_proto::{DesktopEvent, DesktopState};
+use taildesk_proto::{DesktopEvent, DesktopState, MediaInfo};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::displays::Display;
@@ -29,6 +29,8 @@ pub struct Shared {
     last_state: std::sync::Mutex<Option<DesktopState>>,
     /// 단조 시계 기준점 (Frame.ts_us)
     pub epoch: Instant,
+    /// (media) 인코더·소리 정보 (바뀌면 DesktopEvent::MediaInfo)
+    media: std::sync::Mutex<MediaInfo>,
 }
 
 impl Shared {
@@ -45,7 +47,24 @@ impl Shared {
             perm_ax: AtomicBool::new(true),
             last_state: std::sync::Mutex::new(None),
             epoch: Instant::now(),
+            media: std::sync::Mutex::new(MediaInfo::default()),
         }
+    }
+
+    /// (media) 인코더·소리 정보를 고치고, 바뀌었으면 코어에 알린다
+    pub fn set_media(&self, f: impl FnOnce(&mut MediaInfo)) {
+        let mut m = self.media.lock().unwrap();
+        let old = m.clone();
+        f(&mut m);
+        if *m != old {
+            self.send(DesktopEvent::MediaInfo(m.clone()));
+        }
+    }
+
+    /// (media) 지금 인코더·소리 정보를 다시 보낸다 (코어가 새로 붙었을 때)
+    pub fn send_media(&self) {
+        let m = self.media.lock().unwrap().clone();
+        self.send(DesktopEvent::MediaInfo(m));
     }
 
     pub fn send(&self, e: DesktopEvent) {

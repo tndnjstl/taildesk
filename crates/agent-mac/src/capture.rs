@@ -1,8 +1,12 @@
 //! ScreenCaptureKit 캡처 → H.264 인코딩(송출), 스크린샷.
 //!
 //! - 송출: 화면마다 SCStream 하나. 해상도는 기본 **논리 해상도(포인트)** × EncodingParams.scale 로
-//!   SCK(GPU)가 줄여서 준다. 픽셀 형식은 NV12(BT.601 제한범위) → I420 은 복사만 하면 된다.
-//! - SCK 는 화면 변화가 없으면 프레임을 안 준다 → 마지막 프레임(I420)을 보관했다가 KeyFrame 때 재인코딩.
+//!   SCK(GPU)가 줄여서 준다. 픽셀 형식은 NV12(BT.601 제한범위).
+//! - (media) 인코더: VideoToolbox 하드웨어 H.264 우선 — SCK 의 NV12 픽셀 버퍼를 복사 없이 그대로 넣는다.
+//!   안 되면(세션 생성 실패·연속 오류, `TAILDESK_ENCODER=software`) openh264 로 자동 폴백 (그때만 NV12 → I420 복사).
+//!   실제 인코더는 로그와 DesktopEvent::MediaInfo 로 알린다.
+//! - 비트레이트·fps 변경(자동 화질)은 키프레임 없이, 해상도가 바뀔 때만 키프레임.
+//! - SCK 는 화면 변화가 없으면 프레임을 안 준다 → 마지막 프레임(픽셀 버퍼)을 보관했다가 KeyFrame 때 재인코딩.
 //! - 우리 앱(배너)은 필터에서 빼서 원격 화면에 안 찍힌다.
 //! - 스크린샷: SCScreenshotManager 로 물리 픽셀 × scale 크기 BGRA 를 받아 PNG/JPEG.
 
@@ -31,11 +35,12 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCFrameStatus, SCRunningApplication, SCScreenshotManager, SCShareableContent, SCStream, SCStreamConfiguration,
     SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
-use taildesk_media::{encode_image, EncoderSettings, H264Encoder, ImageKind};
+use taildesk_media::{encode_image, EncoderSettings, H264Encoder, ImageKind, VideoEncoder};
 use taildesk_proto::{DesktopEvent, EncodingParams, ImageFormat, Screenshot};
 
 use crate::displays::Display;
 use crate::shared::Shared;
+use crate::vtenc::VtEncoder;
 
 /// 캡처 스레드로 가는 메시지
 #[derive(Debug)]
@@ -55,15 +60,19 @@ pub enum CapMsg {
     RefreshFilter,
 }
 
-/// I420 한 장
+/// SCK 가 준 프레임 한 장 (NV12 픽셀 버퍼, 복사 없음)
 pub struct RawFrame {
-    pub i420: Vec<u8>,
+    pub pb: CFRetained<CVPixelBuffer>,
     pub w: usize,
     pub h: usize,
     pub ts_us: u64,
 }
 
-/// SCK 콜백 → 캡처 스레드 사이 최신 프레임 한 칸 (밀리면 오래된 건 버림)
+// CVPixelBuffer 는 참조 계수 객체라 스레드를 넘겨도 된다 (내용은 읽기만 함)
+unsafe impl Send for RawFrame {}
+
+/// SCK 콜백 → 캡처 스레드 사이 최신 프레임 한 칸 (밀리면 오래된 건 버림).
+/// spare 는 소프트웨어 인코딩 때 쓰는 I420 버퍼 재사용 칸.
 pub struct FrameSlot {
     gen: AtomicU64,
     latest: Mutex<Option<RawFrame>>,
@@ -96,6 +105,8 @@ pub struct Stats {
     pub convert_us: u64,
     pub width: usize,
     pub height: usize,
+    /// (media) 지금 인코더 이름
+    pub encoder: String,
 }
 
 pub type SharedStats = Arc<Mutex<Stats>>;
@@ -126,7 +137,7 @@ pub fn nv12_to_i420(y: &[u8], y_stride: usize, uv: &[u8], uv_stride: usize, w: u
 }
 
 /// CVPixelBuffer(NV12 또는 BGRA) → I420. 돌려주는 값: (w, h)
-unsafe fn pixel_buffer_to_i420(pb: &CVPixelBuffer, out: &mut Vec<u8>) -> Option<(usize, usize)> {
+pub(crate) unsafe fn pixel_buffer_to_i420(pb: &CVPixelBuffer, out: &mut Vec<u8>) -> Option<(usize, usize)> {
     if CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) != 0 {
         return None;
     }
@@ -249,28 +260,12 @@ impl StreamOutput {
             }
             let Some(ib) = sample.image_buffer() else { return };
             let ts_us = iv.shared.now_us();
-            let t0 = Instant::now();
-            let mut buf = iv.slot.take_spare();
-            let Some((w, h)) = pixel_buffer_to_i420(&ib, &mut buf) else {
-                iv.slot.give_back(buf);
+            let (w, h) = (CVPixelBufferGetWidth(&ib) & !1, CVPixelBufferGetHeight(&ib) & !1);
+            if w < 2 || h < 2 {
                 return;
-            };
-            {
-                let mut st = iv.stats.lock().unwrap();
-                st.captured += 1;
-                st.convert_us += t0.elapsed().as_micros() as u64;
             }
-            let was_empty = {
-                let mut latest = iv.slot.latest.lock().unwrap();
-                let old = latest.replace(RawFrame { i420: buf, w, h, ts_us });
-                match old {
-                    Some(o) => {
-                        iv.slot.give_back(o.i420);
-                        false
-                    }
-                    None => true,
-                }
-            };
+            iv.stats.lock().unwrap().captured += 1;
+            let was_empty = iv.slot.latest.lock().unwrap().replace(RawFrame { pb: ib, w, h, ts_us }).is_none();
             if was_empty {
                 let _ = iv.tx.send(CapMsg::FrameReady);
             }
@@ -281,7 +276,7 @@ impl StreamOutput {
 // ───────────────────────── SCK 도우미 ─────────────────────────
 
 /// 완료 블록(오류만 받는)을 기다린다
-fn wait_err(timeout: Duration, f: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<(), String> {
+pub(crate) fn wait_err(timeout: Duration, f: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let blk = RcBlock::new(move |err: *mut NSError| {
         let r = if err.is_null() { Ok(()) } else { Err(unsafe { (*err).localizedDescription().to_string() }) };
@@ -292,7 +287,7 @@ fn wait_err(timeout: Duration, f: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSEr
 }
 
 /// 권한 오류면 안내 문구를 붙인다
-fn explain(err: String) -> String {
+pub(crate) fn explain(err: String) -> String {
     let l = err.to_lowercase();
     if l.contains("declined") || l.contains("tcc") || l.contains("permission") || l.contains("not authorized") || err.contains("권한") || err.contains("거부")
     {
@@ -303,7 +298,7 @@ fn explain(err: String) -> String {
 }
 
 /// 공유 가능한 화면·앱 목록 (권한 없으면 오류)
-fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
+pub(crate) fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
     let (tx, rx) = std::sync::mpsc::channel::<Result<SendBox<Retained<SCShareableContent>>, String>>();
     let blk = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
         let r = match unsafe { Retained::retain(content) } {
@@ -321,7 +316,7 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
 }
 
 /// 이 화면 전체, 단 우리 앱(배너) 창은 뺀 필터
-fn make_filter(content: &SCShareableContent, cg: u32) -> Result<Retained<SCContentFilter>, String> {
+pub(crate) fn make_filter(content: &SCShareableContent, cg: u32) -> Result<Retained<SCContentFilter>, String> {
     unsafe {
         let displays = content.displays();
         let disp = displays.iter().find(|d| d.displayID() == cg).ok_or_else(|| format!("SCK 화면 목록에 {cg} 이 없음"))?;
@@ -371,6 +366,50 @@ pub fn stream_dims(d: &Display, scale: f64) -> (usize, usize) {
     (even(bw * s), even(bh * s))
 }
 
+// ───────────────────────── (media) 인코더 선택 ─────────────────────────
+
+/// `TAILDESK_ENCODER=software` (또는 sw/openh264) 면 하드웨어 인코더를 쓰지 않는다
+pub fn software_forced() -> bool {
+    std::env::var("TAILDESK_ENCODER").is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "software" | "sw" | "openh264"))
+}
+
+/// 하드웨어(VideoToolbox, 픽셀 버퍼 그대로) 또는 소프트웨어(openh264, I420 복사)
+enum Enc {
+    Hw(VtEncoder),
+    Soft(H264Encoder),
+}
+
+impl Enc {
+    fn as_dyn(&mut self) -> &mut dyn VideoEncoder {
+        match self {
+            Enc::Hw(v) => v,
+            Enc::Soft(s) => s,
+        }
+    }
+    fn name(&self) -> String {
+        match self {
+            Enc::Hw(v) => v.name(),
+            Enc::Soft(s) => s.name(),
+        }
+    }
+    fn hardware(&self) -> bool {
+        matches!(self, Enc::Hw(_))
+    }
+    /// 하드웨어 세션은 크기가 고정 (openh264 는 크기가 바뀌면 알아서 다시 만든다 → None)
+    fn dims(&self) -> Option<(usize, usize)> {
+        match self {
+            Enc::Hw(v) => Some(v.dims()),
+            Enc::Soft(_) => None,
+        }
+    }
+    fn set_rate(&mut self, s: EncoderSettings) {
+        self.as_dyn().set_rate(s);
+    }
+    fn request_keyframe(&mut self) {
+        self.as_dyn().request_keyframe();
+    }
+}
+
 // ───────────────────────── 캡처 스레드 ─────────────────────────
 
 struct Active {
@@ -388,7 +427,11 @@ struct Capturer {
     slot: Arc<FrameSlot>,
     queue: DispatchRetained<DispatchQueue>,
     params: EncodingParams,
-    encoder: H264Encoder,
+    /// (media) 지금 인코더 (첫 프레임 때 크기에 맞춰 만든다)
+    enc: Option<Enc>,
+    /// 하드웨어 인코더를 쓰지 않음 (환경변수 또는 이번 송출에서 실패)
+    hw_off: bool,
+    hw_errors: u32,
     active: Option<Active>,
     want: bool,
     last: Option<RawFrame>,
@@ -417,7 +460,9 @@ pub fn spawn(shared: Arc<Shared>, stats: SharedStats) -> Sender<CapMsg> {
                 slot: Arc::new(FrameSlot::new()),
                 queue: DispatchQueue::new("com.tndnjstl.taildesk.sck", None),
                 params,
-                encoder: H264Encoder::new(EncoderSettings { bitrate: params.bitrate, fps: params.fps }),
+                enc: None,
+                hw_off: software_forced(),
+                hw_errors: 0,
                 active: None,
                 want: false,
                 last: None,
@@ -458,7 +503,10 @@ impl Capturer {
                 self.want = true;
                 self.shared.streaming.store(true, Ordering::Relaxed);
                 self.shared.cursor_resend.store(true, Ordering::Relaxed);
-                self.encoder = H264Encoder::new(EncoderSettings { bitrate: self.params.bitrate, fps: self.params.fps });
+                // 새 송출: 인코더는 첫 프레임 때 새로 (첫 프레임 = 키프레임), 하드웨어도 다시 시도
+                self.enc = None;
+                self.hw_off = software_forced();
+                self.hw_errors = 0;
                 self.kf_pending = Some(0);
                 self.fails = 0;
                 if self.active.is_none() {
@@ -470,12 +518,13 @@ impl Capturer {
                 self.shared.streaming.store(false, Ordering::Relaxed);
                 self.kf_pending = None;
                 self.stop_stream();
-                if let Some(f) = self.last.take() {
-                    self.slot.give_back(f.i420);
-                }
+                self.last = None;
+                self.enc = None;
             }
             CapMsg::KeyFrame => {
-                self.encoder.request_keyframe();
+                if let Some(e) = self.enc.as_mut() {
+                    e.request_keyframe();
+                }
                 self.shared.cursor_resend.store(true, Ordering::Relaxed);
                 self.kf_pending = Some(0);
                 self.reencode_last();
@@ -495,7 +544,10 @@ impl Capturer {
             CapMsg::SetEncoding(p) => {
                 let old = self.params;
                 self.params = p;
-                self.encoder.set_settings(EncoderSettings { bitrate: p.bitrate, fps: p.fps });
+                // 비트레이트·fps 는 인코더를 다시 만들지 않고 바꾼다 (키프레임 없음 — 자동 화질이 1초마다 바꿀 수 있음)
+                if let Some(e) = self.enc.as_mut() {
+                    e.set_rate(EncoderSettings { bitrate: p.bitrate, fps: p.fps });
+                }
                 if let Some(a) = &self.active {
                     let d = self.shared.current_display();
                     let dims = d.as_ref().map(|d| stream_dims(d, p.scale)).unwrap_or(a.dims);
@@ -504,7 +556,13 @@ impl Capturer {
                     }
                 }
                 if old != p {
-                    tracing::info!("인코딩 설정: {} kbps, {} fps, scale {}", p.bitrate / 1000, p.fps, p.scale);
+                    let msg = format!("인코딩 설정: {} kbps, {} fps, scale {}", p.bitrate / 1000, p.fps, p.scale);
+                    // 자동 화질은 자주 바꾸므로 비트레이트만 바뀐 건 debug
+                    if old.scale != p.scale {
+                        tracing::info!("{msg}");
+                    } else {
+                        tracing::debug!("{msg}");
+                    }
                 }
             }
             CapMsg::FrameReady => {
@@ -513,9 +571,7 @@ impl Capturer {
                     if self.want {
                         self.encode(&f, false);
                     }
-                    if let Some(old) = self.last.replace(f) {
-                        self.slot.give_back(old.i420);
-                    }
+                    self.last = Some(f);
                 }
             }
             CapMsg::StreamEnded { gen, error } => {
@@ -575,9 +631,10 @@ impl Capturer {
             self.stats_log = Instant::now();
             let st = self.stats.lock().unwrap().clone();
             tracing::debug!(
-                "송출 {}x{}: 캡처 {} 인코딩 {} (키 {}) {:.1}MB, 평균 인코딩 {:.1}ms",
+                "송출 {}x{} [{}]: 캡처 {} 인코딩 {} (키 {}) {:.1}MB, 평균 인코딩 {:.1}ms",
                 st.width,
                 st.height,
+                st.encoder,
                 st.captured,
                 st.encoded,
                 st.keyframes,
@@ -597,33 +654,98 @@ impl Capturer {
         }
     }
 
+    /// (media) 이 크기에 맞는 인코더 (없거나 크기가 다르면 새로). 하드웨어 → 안 되면 openh264.
+    fn ensure_encoder(&mut self, w: usize, h: usize) {
+        if self.enc.as_ref().is_some_and(|e| e.dims() == Some((w, h)) || matches!(e, Enc::Soft(_))) {
+            return;
+        }
+        let s = EncoderSettings { bitrate: self.params.bitrate, fps: self.params.fps };
+        let enc = if self.hw_off {
+            None
+        } else {
+            match VtEncoder::new(w, h, s) {
+                Ok(v) => Some(Enc::Hw(v)),
+                Err(e) => {
+                    self.shared.log("warn", format!("하드웨어 인코더를 쓸 수 없음 → openh264: {e}"));
+                    self.hw_off = true;
+                    None
+                }
+            }
+        };
+        let enc = enc.unwrap_or_else(|| Enc::Soft(H264Encoder::new(s)));
+        let changed = self.enc.as_ref().map(|e| e.name()) != Some(enc.name());
+        if changed {
+            tracing::info!("인코더: {} ({}x{})", enc.name(), w, h);
+        }
+        self.stats.lock().unwrap().encoder = enc.name();
+        self.shared.set_media(|m| {
+            m.video_encoder = enc.name();
+            m.hardware = enc.hardware();
+        });
+        self.enc = Some(enc);
+    }
+
     fn encode(&mut self, f: &RawFrame, again: bool) {
         let t0 = Instant::now();
-        let mut buf = self.slot.take_spare();
-        buf.clear();
-        buf.extend_from_slice(&f.i420);
-        let r = self.encoder.encode_i420(buf, f.w, f.h);
-        self.last_encode = Instant::now();
-        match r {
-            Ok(Some(ef)) => {
-                if ef.keyframe {
-                    self.kf_pending = None;
-                }
-                let ts = if again { self.shared.now_us() } else { f.ts_us }.max(self.last_ts + 1);
-                self.last_ts = ts;
-                {
-                    let mut st = self.stats.lock().unwrap();
-                    st.encoded += 1;
-                    st.keyframes += ef.keyframe as u64;
-                    st.bytes += ef.data.len() as u64;
-                    st.encode_us += t0.elapsed().as_micros() as u64;
-                    st.width = ef.width as usize;
-                    st.height = ef.height as usize;
-                }
-                self.shared.send(DesktopEvent::Frame { data: ef.data, keyframe: ef.keyframe, ts_us: ts, width: ef.width, height: ef.height });
+        let ts = if again { self.shared.now_us() } else { f.ts_us }.max(self.last_ts + 1);
+        self.ensure_encoder(f.w, f.h);
+        let Some(enc) = self.enc.as_mut() else { return };
+        let mut convert_us = 0;
+        let r = match enc {
+            Enc::Hw(v) => v.encode_pixel_buffer(&f.pb, ts),
+            Enc::Soft(sw) => {
+                // 소프트웨어: 이때만 NV12 → I420 복사
+                let mut buf = self.slot.take_spare();
+                let conv = unsafe { pixel_buffer_to_i420(&f.pb, &mut buf) };
+                convert_us = t0.elapsed().as_micros() as u64;
+                let r = match conv {
+                    Some((w, h)) => sw.encode_i420_ref(&buf, w, h).map(|o| o.into_iter().collect()),
+                    None => Ok(Vec::new()),
+                };
+                self.slot.give_back(buf);
+                r
             }
-            Ok(None) => {}
-            Err(e) => tracing::warn!("인코딩 실패: {e}"),
+        };
+        self.last_encode = Instant::now();
+        let frames = match r {
+            Ok(v) => {
+                self.hw_errors = 0;
+                v
+            }
+            Err(e) => {
+                if matches!(self.enc, Some(Enc::Hw(_))) {
+                    self.hw_errors += 1;
+                    tracing::warn!("하드웨어 인코딩 실패({}번째): {e}", self.hw_errors);
+                    if self.hw_errors >= 3 {
+                        // 연속 실패 → 이번 송출은 openh264
+                        self.shared.log("warn", "하드웨어 인코더가 계속 실패 → openh264 로 바꿈");
+                        self.hw_off = true;
+                        self.enc = None;
+                        self.kf_pending = Some(0);
+                    }
+                } else {
+                    tracing::warn!("인코딩 실패: {e}");
+                }
+                return;
+            }
+        };
+        for ef in frames {
+            if ef.keyframe {
+                self.kf_pending = None;
+            }
+            let ts = ts.max(self.last_ts + 1);
+            self.last_ts = ts;
+            {
+                let mut st = self.stats.lock().unwrap();
+                st.encoded += 1;
+                st.keyframes += ef.keyframe as u64;
+                st.bytes += ef.data.len() as u64;
+                st.encode_us += t0.elapsed().as_micros() as u64 - convert_us;
+                st.convert_us += convert_us;
+                st.width = ef.width as usize;
+                st.height = ef.height as usize;
+            }
+            self.shared.send(DesktopEvent::Frame { data: ef.data, keyframe: ef.keyframe, ts_us: ts, width: ef.width, height: ef.height });
         }
     }
 
@@ -683,11 +805,19 @@ impl Capturer {
         let stream = &a.stream;
         match wait_err(Duration::from_secs(3), |b| unsafe { stream.updateConfiguration_completionHandler(&cfg, Some(b)) }) {
             Ok(()) => {
+                let resized = a.dims != dims;
                 a.dims = dims;
                 a.fps = fps;
-                self.encoder.request_keyframe();
-                self.kf_pending = Some(0);
-                tracing::info!("캡처 설정 변경: {}x{}, {} fps", dims.0, dims.1, fps);
+                if resized {
+                    // 크기가 바뀌면 인코더를 새 크기로 (첫 프레임 = 키프레임). fps 만 바뀐 건 키프레임 없음.
+                    if let Some(e) = self.enc.as_mut() {
+                        e.request_keyframe();
+                    }
+                    self.kf_pending = Some(0);
+                    tracing::info!("캡처 설정 변경: {}x{}, {} fps", dims.0, dims.1, fps);
+                } else {
+                    tracing::debug!("캡처 fps 변경: {fps}");
+                }
             }
             Err(e) => {
                 tracing::warn!("캡처 설정 변경 실패({e}) → 다시 시작");
@@ -698,10 +828,10 @@ impl Capturer {
 
     fn restart(&mut self) {
         self.stop_stream();
-        if let Some(f) = self.last.take() {
-            self.slot.give_back(f.i420);
+        self.last = None;
+        if let Some(e) = self.enc.as_mut() {
+            e.request_keyframe();
         }
-        self.encoder.request_keyframe();
         self.kf_pending = Some(0);
         if self.want {
             self.try_start();
@@ -719,9 +849,7 @@ impl Capturer {
             let _ = unsafe { a.stream.removeStreamOutput_type_error(proto, SCStreamOutputType::Screen) };
             tracing::info!("캡처 중지");
         }
-        if let Some(f) = self.slot.latest.lock().unwrap().take() {
-            self.slot.give_back(f.i420);
-        }
+        self.slot.latest.lock().unwrap().take();
         self.set_capturing(false);
     }
 }

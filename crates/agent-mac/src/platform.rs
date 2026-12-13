@@ -15,6 +15,7 @@ use taildesk_proto::{DesktopCommand, DesktopEvent, InputEvent};
 
 use crate::capture::{self, CapMsg, SharedStats};
 use crate::clipboard::{self, ClipMsg};
+use crate::sckaudio::{self, AudMsg};
 use crate::shared::Shared;
 
 pub struct Platform {
@@ -22,6 +23,8 @@ pub struct Platform {
     cap: Sender<CapMsg>,
     input: Sender<(u32, InputEvent)>,
     clip: Sender<ClipMsg>,
+    /// (media) 시스템 소리
+    audio: Sender<AudMsg>,
 }
 
 impl Platform {
@@ -35,7 +38,9 @@ impl Platform {
         let clip = clipboard::spawn(shared.clone());
         crate::cursor::spawn(shared.clone());
         spawn_monitor(shared.clone(), cap.clone());
-        Arc::new(Self { shared, cap, input, clip })
+        init_media(&shared);
+        let audio = sckaudio::spawn(shared.clone());
+        Arc::new(Self { shared, cap, input, clip, audio })
     }
 
     /// 코어가 (새로) 붙었을 때: Ready + 화면 목록 + 상태
@@ -43,11 +48,13 @@ impl Platform {
         self.shared.send(DesktopEvent::Ready);
         self.shared.send_displays();
         self.shared.publish_state(true);
+        self.shared.send_media();
     }
 
     /// 송출·배너·눌린 입력을 모두 정리 (코어 재시작·종료 때)
     pub fn reset(&self) {
         let _ = self.cap.send(CapMsg::Stop);
+        let _ = self.audio.send(AudMsg::Set(false));
         let _ = self.input.send((0, InputEvent::ReleaseAll));
         crate::banner::update(Vec::new(), self.shared.evt.clone(), || {});
     }
@@ -94,10 +101,36 @@ impl Platform {
             DesktopCommand::Shutdown => {
                 self.reset();
             }
+            DesktopCommand::SetAudio { on } => {
+                let _ = self.audio.send(AudMsg::Set(on));
+            }
             #[allow(unreachable_patterns)]
             other => tracing::debug!("처리하지 않는 명령: {other:?}"),
         }
     }
+}
+
+/// (media) 처음 알릴 인코더·소리 정보. 하드웨어 인코더는 작은 세션을 만들어 보고 정한다
+/// (실제 송출 때 다시 확인해 바뀌면 다시 알림).
+fn init_media(shared: &Shared) {
+    let (name, hw) = if capture::software_forced() {
+        ("openh264".to_string(), false)
+    } else {
+        match crate::vtenc::probe() {
+            Ok(n) => (n, true),
+            Err(e) => {
+                tracing::info!("하드웨어 H.264 를 쓸 수 없음 → openh264: {e}");
+                ("openh264".to_string(), false)
+            }
+        }
+    };
+    tracing::info!("인코더: {name}{}", if hw { " (하드웨어)" } else { "" });
+    shared.set_media(|m| {
+        m.video_encoder = name;
+        m.hardware = hw;
+        m.audio = true;
+        m.audio_source = sckaudio::SOURCE.into();
+    });
 }
 
 /// ~/Downloads (없으면 만든다)
