@@ -6,6 +6,7 @@ members = [
     "crates/agent-core",
     "crates/agent-win",
     "crates/agent-mac",
+    "crates/agent-android",
     "crates/cli",
     "apps/client-win",
 ]
