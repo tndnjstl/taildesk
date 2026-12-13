@@ -46,6 +46,7 @@ export const I = {
   plug: s('<path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0V8zM12 17v5"/>'),
   zoomOut: s('<circle cx="11" cy="11" r="7"/><path d="M8 11h6M20 20l-4-4"/>'),
   display: s('<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v3M8 20h8"/><path d="M9 10.5h6"/>'),
+  menu: s('<path d="M4 7h16M4 12h16M4 17h16"/>'),
   more: s('<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>'),
   link: s('<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>'),
   wifiOff: s('<path d="M2 2l20 20M8.5 16.5a5 5 0 0 1 7 0M5 13a10 10 0 0 1 5.2-2.8M19 13a10 10 0 0 0-2.3-1.6M2 8.8a15 15 0 0 1 4.2-2.6M22 8.8A15 15 0 0 0 10.7 5"/><path d="M12 20h.01"/>'),
