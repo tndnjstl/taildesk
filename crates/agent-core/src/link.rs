@@ -6,7 +6,7 @@
 //!   연결이 끊긴 동안 생긴 기록은 모아 뒀다가(최대 500개) 다시 붙으면 보낸다.
 //! - 서버가 `open` 을 보내면 서버 경유 세션을 연다: 시그널은 `sig` 로 오가고, 세션 코드는 직접 접속과 같다
 //!   ([`crate::signaling::run_relayed`]). 접속자 신원은 서버가 tailscale whois 로 확인해 준 값을 믿는다.
-//! - 끊기면 지수 백오프(1초 → 최대 60초)로 다시 붙는다. 서버가 없거나 죽어도 에이전트의 직접 접속은 그대로 동작한다.
+//! - 끊기면 지수 백오프(1초 → 최대 60초, 10초 넘게 잘 붙어 있었으면 1초부터)로 다시 붙는다. 서버가 없거나 죽어도 에이전트의 직접 접속은 그대로 동작한다.
 //! - TURN 자격([`Shared::ice_servers`])은 서버에 붙어 있을 때만 쓴다 (서버가 죽었는데 TURN 을 기다리지 않게).
 
 use std::collections::{HashMap, VecDeque};
@@ -274,7 +274,8 @@ pub async fn run(core: Arc<Core>, server: String) {
                 let why = session(&core, ws).await;
                 core.link.set_disconnected();
                 tracing::info!("TailDesk 서버 연결 끊김: {why}");
-                if started.elapsed() > Duration::from_secs(60) {
+                // 한동안 잘 붙어 있었으면(서버 재시작 등) 곧바로 다시 시도
+                if started.elapsed() > Duration::from_secs(10) {
                     backoff = Duration::from_secs(1);
                 }
             }
