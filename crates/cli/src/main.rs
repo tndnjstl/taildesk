@@ -1,9 +1,11 @@
 //! `taildesk` CLI — 에이전트 HTTP API 로 원격 화면을 보고 조작한다 (ssh·AI 용).
 //!
 //! 직접 캡처하지 않고 에이전트(`http://호스트:47800/api/…`)만 부르므로 ssh 세션에서도 동작한다.
+//! 기기 목록·접속 기록(`devices`·`history`)과 `--host` 이름 찾기(DNS 실패 시)는 TailDesk 서버(`--server`)에 묻는다.
 //! 오류는 한국어로 표준 오류에 찍고 종료 코드 1.
 
 use std::io::{IsTerminal, Read, Write};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +14,7 @@ use base64::Engine;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
+use taildesk_proto::server::{DeviceInfo, DevicesResponse, HistoryResponse, DEFAULT_SERVER, SERVER_PORT};
 use taildesk_proto::{Action, ApiError, ClipboardBody, HostInfo, InputRequest, MouseButton, PeersResponse, SessionInfo, SessionKind, DEFAULT_PORT};
 
 const USER_AGENT: &str = concat!("taildesk-cli/", env!("CARGO_PKG_VERSION"));
@@ -36,8 +39,12 @@ const COORDS_HELP: &str = "\
   taildesk clip get
   taildesk input '{\"actions\":[{\"type\":\"click\",\"x\":10,\"y\":20},{\"type\":\"key\",\"combo\":\"enter\"}]}'
   taildesk hosts                           # 테일넷의 다른 TailDesk 기기
+  taildesk devices                         # TailDesk 서버의 기기 목록 (서버 연결 여부 포함)
+  taildesk history --device hp-windows     # 접속 기록 (누가 언제 붙었나)
 
-호스트: --host (또는 환경 변수 TAILDESK_HOST) 에 테일넷 이름·주소를 준다. \"이름:포트\" 도 된다.";
+호스트: --host (또는 환경 변수 TAILDESK_HOST) 에 테일넷 이름·주소를 준다. \"이름:포트\" 도 된다.
+  이름을 DNS 로 못 찾으면 TailDesk 서버의 기기 목록에서 찾는다.
+서버: --server (또는 환경 변수 TAILDESK_SERVER). 기본 http://100.115.34.104:47900 (han-ubuntu), \"off\" 면 쓰지 않음.";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -61,6 +68,9 @@ struct Cli {
     /// 에이전트 포트 (기본 47800)
     #[arg(long, global = true, value_name = "포트", default_value_t = DEFAULT_PORT, hide_default_value = true, help_heading = "공통 옵션")]
     port: u16,
+    /// TailDesk 서버 (기기 목록·접속 기록·이름 찾기). 기본: 환경 변수 TAILDESK_SERVER, 없으면 han-ubuntu(100.115.34.104:47900). "off" = 안 씀
+    #[arg(long, global = true, value_name = "서버", help_heading = "공통 옵션")]
+    server: Option<String>,
     /// 결과를 JSON 으로 출력
     #[arg(long, global = true, help_heading = "공통 옵션")]
     json: bool,
@@ -214,6 +224,18 @@ enum Cmd {
     },
     /// 테일넷 기기 목록과 TailDesk 실행 여부
     Hosts,
+    /// TailDesk 서버의 기기 목록 (에이전트가 서버에 연결됐는지 포함)
+    Devices,
+    /// TailDesk 서버의 접속 기록 (최근 것부터)
+    #[command(override_usage = "taildesk history [--device 기기] [--limit N]")]
+    History {
+        /// 이 기기만 (기기 id 또는 이름)
+        #[arg(long, value_name = "기기")]
+        device: Option<String>,
+        /// 최대 개수 (기본 30)
+        #[arg(long, value_name = "N", default_value_t = 30, hide_default_value = true)]
+        limit: usize,
+    },
     /// 동작 묶음 JSON(InputRequest)을 그대로 보냄. 생략하거나 "-" 면 표준 입력
     #[command(override_usage = "taildesk input ['{\"actions\":[…]}' | -]")]
     Input {
@@ -357,12 +379,19 @@ fn base_url(host: &str, port: u16) -> Result<String> {
 struct Api {
     base: String,
     agent: ureq::Agent,
+    /// 오류 문장에 쓸 이름
+    what: &'static str,
 }
 
 impl Api {
     fn new(base: String) -> Api {
         let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).user_agent(USER_AGENT).build();
-        Api { base, agent }
+        Api { base, agent, what: "에이전트" }
+    }
+
+    fn named(mut self, what: &'static str) -> Api {
+        self.what = what;
+        self
     }
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<ureq::Response> {
@@ -382,18 +411,18 @@ impl Api {
             Err(ureq::Error::Transport(t)) => {
                 let why = match t.kind() {
                     ureq::ErrorKind::Dns => "이름을 찾을 수 없습니다 (테일넷 이름이 맞는지, tailscale 이 켜져 있는지 확인)",
-                    ureq::ErrorKind::ConnectionFailed => "연결할 수 없습니다 (에이전트가 꺼져 있거나 포트가 다름)",
+                    ureq::ErrorKind::ConnectionFailed => "연결할 수 없습니다 (꺼져 있거나 포트가 다름)",
                     ureq::ErrorKind::Io => "통신 중 오류 또는 시간 초과",
                     _ => "요청 실패",
                 };
-                bail!("에이전트({})에 {why}: {t}", self.base)
+                bail!("{}({})에 {why}: {t}", self.what, self.base)
             }
         }
     }
 
     fn json<T: serde::de::DeserializeOwned>(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<T> {
         let r = self.call(method, path, body, timeout)?;
-        r.into_json::<T>().context("에이전트 응답을 해석할 수 없습니다")
+        r.into_json::<T>().with_context(|| format!("{} 응답을 해석할 수 없습니다", self.what))
     }
 }
 
@@ -790,14 +819,194 @@ fn hosts(api: &Api, cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+// ───────────────────────── TailDesk 서버 ─────────────────────────
+
+/// `--server` / TAILDESK_SERVER / 기본값 → "http://호스트:포트". "off"·빈 값이면 None
+fn server_url(cli: &Cli) -> Result<Option<String>> {
+    let s = cli.server.clone().or_else(|| std::env::var("TAILDESK_SERVER").ok()).unwrap_or_else(|| DEFAULT_SERVER.into());
+    let t = s.trim();
+    if t.is_empty() || ["off", "none", "no", "0"].contains(&t.to_ascii_lowercase().as_str()) {
+        return Ok(None);
+    }
+    base_url(t, SERVER_PORT).map(Some)
+}
+
+fn server_api(cli: &Cli) -> Result<Api> {
+    let url = server_url(cli)?.ok_or_else(|| anyhow!("TailDesk 서버를 껐습니다 (--server 또는 TAILDESK_SERVER 로 주소를 주세요)"))?;
+    Ok(Api::new(url).named("TailDesk 서버"))
+}
+
+/// 서버 기기 목록에서 이름으로 찾기 → (IP, 에이전트 포트)
+fn find_device<'a>(devices: &'a [DeviceInfo], name: &str) -> Option<&'a DeviceInfo> {
+    let n = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let names = |d: &DeviceInfo| -> Vec<String> {
+        let mut v = vec![d.id.clone(), d.name.clone(), d.dns_name.trim_end_matches('.').to_string(), d.dns_name.split('.').next().unwrap_or("").to_string(), d.ip.clone()];
+        if let Some(h) = &d.taildesk {
+            v.extend([h.name.clone(), h.hostname.clone(), h.dns_name.trim_end_matches('.').to_string()]);
+        }
+        v.into_iter().filter(|x| !x.is_empty()).map(|x| x.to_ascii_lowercase()).collect()
+    };
+    let mut found: Vec<&DeviceInfo> = devices.iter().filter(|d| !d.ip.is_empty() && names(d).contains(&n)).collect();
+    // 에이전트가 있는 쪽, 기본 포트 쪽을 먼저
+    found.sort_by_key(|d| (d.taildesk.is_none(), d.port != DEFAULT_PORT && d.port != 0));
+    found.first().copied()
+}
+
+/// "호스트[:포트]" → (호스트, 포트). base_url 을 통과한 값만 넣는다.
+fn split_host(host: &str) -> (String, Option<u16>) {
+    let mut h = host.trim();
+    for p in ["http://", "https://", "ws://"] {
+        if let Some(rest) = h.strip_prefix(p) {
+            h = rest;
+        }
+    }
+    let h = h.split('/').next().unwrap_or("").trim();
+    if let Some(rest) = h.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']').unwrap_or((rest, ""));
+        return (ip.to_string(), after.strip_prefix(':').and_then(|p| p.parse().ok()));
+    }
+    match h.split_once(':') {
+        Some((n, p)) if !p.contains(':') => (n.to_string(), p.parse().ok()),
+        _ => (h.to_string(), None),
+    }
+}
+
+/// `--host` 가 DNS 로 안 풀리는 이름이면 TailDesk 서버의 기기 목록에서 IP(·포트)를 찾는다.
+fn resolve_host(cli: &Cli, host: &str) -> Result<String> {
+    let base = base_url(host, cli.port)?;
+    let (bare, port) = split_host(host);
+    if bare.parse::<IpAddr>().is_ok() || (bare.as_str(), port.unwrap_or(cli.port)).to_socket_addrs().is_ok() {
+        return Ok(base);
+    }
+    let Ok(Some(_)) = server_url(cli) else { return Ok(base) };
+    let api = server_api(cli)?;
+    let Ok(list) = api.json::<DevicesResponse>("GET", "/api/devices", None, Duration::from_secs(8)) else { return Ok(base) };
+    let Some(d) = find_device(&list.devices, &bare) else {
+        bail!("'{bare}' 을(를) DNS 로도, TailDesk 서버({})의 기기 목록에서도 찾을 수 없습니다 (taildesk devices 로 이름 확인)", api.base);
+    };
+    // 포트를 따로 안 줬으면 그 기기의 에이전트 포트
+    let port = port.or((cli.port != DEFAULT_PORT).then_some(cli.port)).unwrap_or(if d.port == 0 { DEFAULT_PORT } else { d.port });
+    if !cli.json {
+        eprintln!("({bare} → {}:{port}, TailDesk 서버 기기 목록으로 찾음)", d.ip);
+    }
+    base_url(&d.ip, port)
+}
+
+fn devices(cli: &Cli) -> Result<()> {
+    let api = server_api(cli)?;
+    let v: Value = api.json("GET", "/api/devices", None, Duration::from_secs(15))?;
+    if cli.json {
+        print_json(&v);
+        return Ok(());
+    }
+    let r: DevicesResponse = serde_json::from_value(v).context("서버 응답을 해석할 수 없습니다")?;
+    let s = &r.server;
+    println!(
+        "TailDesk 서버 {} v{} ({}) — 에이전트 {}대 연결, TURN {}",
+        s.name,
+        s.version,
+        api.base.trim_start_matches("http://"),
+        s.agents,
+        if s.turn { "있음" } else { "없음" }
+    );
+    let rows: Vec<Vec<String>> = r
+        .devices
+        .iter()
+        .map(|d| {
+            let mut name = d.name.clone();
+            if d.is_server {
+                name.push_str(" (서버)");
+            }
+            if d.is_you {
+                name.push_str(" *");
+            }
+            let td = match &d.taildesk {
+                Some(h) => format!("{} · 화면 {} · 접속 {}", h.version, h.displays.len(), h.sessions.len()),
+                None => "-".into(),
+            };
+            vec![
+                name,
+                d.id.clone(),
+                d.os.clone(),
+                if d.online { "온라인".into() } else { "오프라인".into() },
+                td,
+                if d.registered { "연결됨".into() } else if d.taildesk.is_some() { "안 됨".into() } else { String::new() },
+                d.problems.join(", "),
+            ]
+        })
+        .collect();
+    println!("{}", table(&["이름", "ID", "OS", "상태", "TailDesk", "서버", "문제"], &rows));
+    println!("(* = 이 기기)  예: taildesk --host <이름 또는 ID> shot");
+    Ok(())
+}
+
+fn history(cli: &Cli, device: Option<&str>, limit: usize) -> Result<()> {
+    let api = server_api(cli)?;
+    let mut q = format!("/api/history?limit={}", limit.clamp(1, 5000));
+    if let Some(d) = device {
+        q.push_str(&format!("&device={}", encode_path(d)));
+    }
+    let v: Value = api.json("GET", &q, None, Duration::from_secs(15))?;
+    if cli.json {
+        print_json(&v);
+        return Ok(());
+    }
+    let r: HistoryResponse = serde_json::from_value(v).context("서버 응답을 해석할 수 없습니다")?;
+    if r.entries.is_empty() {
+        println!("접속 기록이 없습니다");
+        return Ok(());
+    }
+    let rows: Vec<Vec<String>> = r
+        .entries
+        .iter()
+        .map(|e| {
+            let from = if e.from_user.is_empty() || e.from_user == e.from_device || e.from_user == "local" { e.from_device.clone() } else { format!("{}({})", e.from_device, e.from_user) };
+            let dur = match (e.active, e.end) {
+                (true, _) => format!("진행 중 {}", dur_text(now_ms().saturating_sub(e.start))),
+                (false, Some(end)) => dur_text(end.saturating_sub(e.start)),
+                (false, None) => "끝 모름".into(),
+            };
+            let mut how = vec![match e.kind {
+                SessionKind::Viewer => if e.client.name.is_empty() { e.client.app.clone() } else { e.client.name.clone() },
+                SessionKind::Ai => "AI".into(),
+            }];
+            if e.relayed {
+                how.push("서버 경유".into());
+            }
+            if e.view_only {
+                how.push("보기 전용".into());
+            }
+            vec![ago(e.start), dur, if e.device.is_empty() { e.device_id.clone() } else { e.device.clone() }, from, e.addr.clone(), how.join(", ")]
+        })
+        .collect();
+    println!("{}", table(&["시작", "기간", "대상 PC", "접속한 기기", "주소", "방식"], &rows));
+    println!("(최근 {}건 / 전체 {}건)", r.entries.len(), r.total);
+    Ok(())
+}
+
+/// "45초", "12분", "2시간 5분"
+fn dur_text(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..=59 => format!("{s}초"),
+        60..=3599 => format!("{}분", s / 60),
+        _ => format!("{}시간 {}분", s / 3600, s % 3600 / 60),
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
+    match &cli.cmd {
+        Cmd::Devices => return devices(&cli),
+        Cmd::History { device, limit } => return history(&cli, device.as_deref(), *limit),
+        _ => {}
+    }
     let host = cli.host.clone().or_else(|| std::env::var("TAILDESK_HOST").ok().filter(|s| !s.trim().is_empty())).unwrap_or_else(|| "127.0.0.1".into());
     if let Some(s) = cli.scale {
         if !s.is_finite() || s <= 0.0 {
             bail!("--scale 은 0 보다 커야 합니다");
         }
     }
-    let api = Api::new(base_url(&host, cli.port)?);
+    let api = Api::new(resolve_host(&cli, &host)?);
     if let Some((actions, desc)) = actions_for(&cli.cmd)? {
         let req = InputRequest { display: cli.display, scale: cli.scale, actions };
         return send_input(&api, &cli, &req, &desc);
@@ -841,6 +1050,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Hosts => hosts(&api, &cli),
+        Cmd::Devices | Cmd::History { .. } => unreachable!("서버 명령은 위에서 처리"),
         Cmd::Input { request } => {
             let s = match request.as_deref() {
                 None | Some("-") => {
@@ -961,6 +1171,34 @@ mod tests {
         assert!(input_timeout(&r.actions) >= Duration::from_millis(30_100));
         assert!(parse_input_json("{", None, None).unwrap_err().to_string().contains("해석할 수 없습니다"));
         assert!(parse_input_json(r#"{"actions":[]}"#, None, None).is_err());
+    }
+
+    #[test]
+    fn server_helpers() {
+        assert_eq!(split_host("hp-windows"), ("hp-windows".into(), None));
+        assert_eq!(split_host("http://mac:47831/x"), ("mac".into(), Some(47831)));
+        assert_eq!(split_host("[fd7a::1]:5"), ("fd7a::1".into(), Some(5)));
+        assert_eq!(split_host("fd7a::1"), ("fd7a::1".into(), None));
+        let c = parse(&["--server", "off", "devices"]).unwrap();
+        assert_eq!(server_url(&c).unwrap(), None);
+        let c = parse(&["--server", "han-ubuntu", "history", "--device", "hp-windows", "--limit", "5"]).unwrap();
+        assert_eq!(server_url(&c).unwrap().as_deref(), Some("http://han-ubuntu:47900"));
+        assert!(matches!(&c.cmd, Cmd::History { device: Some(d), limit: 5 } if d == "hp-windows"));
+        let mk = |id: &str, name: &str, ip: &str, port: u16, agent: bool| DeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            ip: ip.into(),
+            dns_name: format!("{name}.tail1234.ts.net."),
+            port,
+            taildesk: agent.then(HostInfo::default),
+            ..Default::default()
+        };
+        let list = vec![mk("100.64.0.2:47831", "MacBook", "100.64.0.2", 47831, true), mk("100.64.0.2", "macbook", "100.64.0.2", 47800, true), mk("100.64.0.3", "hp-windows", "100.64.0.3", 0, false)];
+        assert_eq!(find_device(&list, "MACBOOK").unwrap().id, "100.64.0.2", "기본 포트 먼저");
+        assert_eq!(find_device(&list, "hp-windows.tail1234.ts.net.").unwrap().ip, "100.64.0.3");
+        assert_eq!(find_device(&list, "100.64.0.2:47831").unwrap().port, 47831);
+        assert!(find_device(&list, "nope").is_none());
+        assert_eq!(dur_text(61_000), "1분");
     }
 
     #[test]

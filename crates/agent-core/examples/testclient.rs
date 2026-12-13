@@ -7,6 +7,9 @@
 //! cargo run -p taildesk-agent-core --example testclient -- --url hp-windows --send-file big.zip
 //! cargo run -p taildesk-agent-core --example testclient -- --url 127.0.0.1:47841 --audio --seconds 10      # 소리 수신·레벨
 //! cargo run -p taildesk-agent-core --example testclient -- --url 127.0.0.1:47841 --seconds 30 --loss 0.1 --loss-start 3 --loss-secs 10
+//! # TailDesk 서버 경유 (시그널링 중계) + TURN 릴레이만 (iceTransportPolicy=relay)
+//! cargo run -p taildesk-agent-core --example testclient -- --url ws://100.115.34.104:47900/ws/100.127.226.94:47831 \
+//!     --ice http://100.115.34.104:47900 --relay
 //! ```
 //! `--audio` 는 소리를 켜고 Opus 패킷 수·손실·레벨(dBFS)만 잰다 (소리를 파일로 남기지 않음).
 //! `--loss` 는 받은 영상 RTP 를 그 비율만큼 버려(이 클라이언트 안에서만) 자동 화질 반응을 본다.
@@ -75,6 +78,21 @@ struct Args {
     /// 받은 RTCP 를 이만큼(ms) 늦게 처리해 지연을 흉내 (에이전트가 재는 RTT 가 그만큼 늘어남)
     #[arg(long, default_value_t = 0)]
     rtcp_delay_ms: u64,
+    /// 이 TailDesk 서버의 /api/ice (TURN) 를 ICE 서버로 쓴다 (예 http://100.115.34.104:47900)
+    #[arg(long, value_name = "서버")]
+    ice: Option<String>,
+    /// TURN 릴레이 후보만 쓴다 (iceTransportPolicy=relay). --ice 와 함께
+    #[arg(long, requires = "ice")]
+    relay: bool,
+}
+
+/// TailDesk 서버의 `/api/ice`
+fn fetch_ice(server: &str) -> Result<Vec<taildesk_agent_core::proto::server::IceServer>, String> {
+    let s = server.trim().trim_end_matches('/');
+    let base = if s.starts_with("http://") || s.starts_with("https://") { s.to_string() } else { format!("http://{s}") };
+    let v: taildesk_agent_core::proto::server::IceConfig =
+        ureq::get(&format!("{base}/api/ice")).timeout(std::time::Duration::from_secs(5)).call().map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())?;
+    Ok(v.ice_servers)
 }
 
 /// 상대가 testagent(testdesk 가짜 데스크톱)인지 `/api/info` 로 확인. 응답이 없으면 None.
@@ -131,6 +149,16 @@ async fn main() {
         },
         None => None,
     };
+    let ice_servers = match &a.ice {
+        Some(s) => match fetch_ice(s) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("실패: {s} 에서 ICE(TURN) 정보를 가져올 수 없습니다: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => vec![],
+    };
     let opts = Options {
         url: target,
         seconds: a.seconds,
@@ -145,6 +173,8 @@ async fn main() {
         audio: a.audio,
         loss: a.loss.map(|rate| LossPlan { rate: rate.clamp(0.0, 1.0), start: a.loss_start, secs: a.loss_secs }),
         rtcp_delay_ms: a.rtcp_delay_ms,
+        ice_servers,
+        relay_only: a.relay,
         script: Vec::new(),
     };
     let url = opts.url.clone();
@@ -194,6 +224,8 @@ async fn main() {
             "injectedDrops": r.injected_drops,
             "media": r.media.last().map(|m| &m.1),
             "targetHistory": r.target_history(),
+            "localCandidates": r.local_candidates,
+            "relayOnly": a.relay,
         });
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
     } else {
@@ -256,6 +288,9 @@ async fn main() {
         }
         println!("control     : {}", r.control_counts.iter().map(|(k, v)| format!("{k}×{v}")).collect::<Vec<_>>().join(", "));
         println!("최대 시청자 : {}", r.max_viewers_seen);
+        if !r.local_candidates.is_empty() {
+            println!("ICE 후보    : {}{}", r.local_candidates.join(", "), if a.relay { " (릴레이만)" } else { "" });
+        }
         if r.inputs_sent > 0 {
             println!("입력 보냄   : {}개", r.inputs_sent);
         }

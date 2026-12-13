@@ -1,0 +1,12 @@
+# deploy/server/Dockerfile 의 빌드 문맥 (저장소 루트)
+.git
+target
+target-*
+**/node_modules
+dist
+apps/client-android/.gradle
+apps/client-android/build
+apps/client-android/app/build
+apps/client-mac/build
+*.log
+.env

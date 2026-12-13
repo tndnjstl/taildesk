@@ -29,8 +29,9 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
     클라는 영상·소리 트랙을 각자 `new MediaStream([track])` 으로 나눠 붙이는 게 좋다.
   - 소리 RTP 는 클라가 control 로 `{"t":"audio","on":true}` 를 보내야 흐른다 (기본 꺼짐 — 아무도 안 들으면 캡처 안 함).
     m=audio 가 없는 offer = 소리를 모르는 예전 에이전트.
-- 클라는 STUN/TURN 없이 `new RTCPeerConnection({iceServers: []})`.
-- trickle ICE. 에이전트는 테일넷 주소 후보만 보낸다.
+- 클라는 STUN/TURN 없이 `new RTCPeerConnection({iceServers: []})` 로도 된다. TailDesk 서버가 있으면 그 `/api/ice` 의
+  TURN 을 넣을 수 있다 (6장 — 직접 UDP 가 안 될 때 TURN 릴레이로).
+- trickle ICE. 에이전트는 테일넷 주소 후보(+ 서버에 붙어 있으면 TURN relay 후보)만 보낸다.
 - WebSocket 이 끊기면 세션 종료. 클라는 끊기면 3초 뒤 재접속 시도(단, `kicked` 받았으면 재접속 안 함).
 
 ## 2. 데이터채널
@@ -227,5 +228,67 @@ interface TaildeskNative {
   → 웹 클라이언트는 다리의 `peers()` 가 null 이면 **같은 출처 `/api/peers`** 를 먼저 시도한다.
 - 맥 앱(`/Applications/TailDesk.app`)은 WKWebView + `WKScriptMessageHandlerWithReply` 로 다리 전체(peers = 로컬 `tailscale status --json`)를 제공한다.
 
-웹 클라이언트의 호스트 찾기 순서: ① `taildeskNative.peers()` ② 같은 출처 `/api/peers` ③ 저장된 호스트들의 `/api/peers`
-④ `taildeskNative.seedHosts()` / 설정에서 직접 입력한 호스트.
+웹 클라이언트의 호스트 찾기 순서: ⓪ TailDesk 서버 `/api/devices` (6장) ① `taildeskNative.peers()` ② 같은 출처 `/api/peers`
+③ 저장된 호스트들의 `/api/peers` ④ `taildeskNative.seedHosts()` / 설정에서 직접 입력한 호스트.
+
+## 6. TailDesk 서버 (랑데부·릴레이, 선택)
+
+RustDesk 의 hbbs(랑데부)+hbbr(릴레이) 역할. han-ubuntu 에서 docker 로 돈다 (`crates/server`, `deploy/server`).
+**없어도 된다** — 에이전트·클라이언트는 서버가 꺼져 있으면 1~5장의 직접 접속만 쓴다. 정본 타입은 `crates/proto/src/server.rs`.
+
+- 주소: `http://100.115.34.104:47900` (= `han-ubuntu:47900`). 테일넷 주소·루프백에만 바인드, 요청마다 원격 주소 확인(아니면 403).
+- 포트: 47900/tcp (HTTP·WebSocket), 3478/udp+tcp (TURN), 49160-49200/udp (TURN 릴레이).
+
+### 6.1 HTTP API (모든 응답 CORS `*`)
+
+| 메서드 · 경로 | 응답 |
+|---|---|
+| `GET /api/info` | ServerInfo `{"kind":"taildesk-server","name":"han-ubuntu","version":"0.1.0","protocol":1,"tailscaleIps":[…],"dnsName":"…","started":ms,"agents":2,"turn":true}` — `kind` 로 에이전트와 구분 |
+| `GET /api/devices` | `{"server":ServerInfo,"devices":[DeviceInfo]}` — 서버의 `tailscale status` 기기 + 서버에 붙은 에이전트 + 예전 에이전트(서버 미지원, `:47800/api/info` 로 확인) |
+| `GET /api/history?limit=200&device=기기` | `{"entries":[HistoryEntry],"total":N}` 최근 것부터 (`device` = 기기 id 또는 이름) |
+| `GET /api/ice` | `{"iceServers":[{"urls":["turn:100.115.34.104:3478?transport=udp","turn:…?transport=tcp"],"username":"만료유닉스초","credential":"…"}],"ttl":259200,"expires":ms}` |
+| `DELETE /api/devices/{기기}/sessions/{세션}` | `{"ok":true}` — 서버에 붙은 에이전트면 연결로, 아니면 에이전트 API 를 직접 부름 |
+| `GET /api/peers` | 4장과 같은 모양 (예전 클라이언트가 서버 주소를 '저장한 호스트' 로 넣어도 목록이 보이게) |
+| `GET /download/` · `/download/{파일}` | 설치 파일 목록(HTML)·받기. APK 는 `application/vnd.android.package-archive` |
+| `GET /` | 내장 웹 클라이언트 (대시보드) |
+
+DeviceInfo: `{"id":"100.126.63.121","name":"hp-windows","dnsName":"…","ip":"100.126.63.121","os":"windows","online":true,
+"isServer":false,"isYou":false,"port":47800,"registered":true,"taildesk":HostInfo|없음,"lastSeen":ms,"problems":["…"]}`
+— `id` 는 테일넷 IP, 기본 포트(47800)가 아니면 `"IP:포트"` (웹 클라이언트의 호스트 키와 같은 모양). `registered` = 에이전트가 서버에 상시 연결 중(서버 경유 접속 가능).
+
+HistoryEntry: `{"sessionId":"s-…","deviceId":"100.126.63.121","device":"hp-windows","kind":"viewer"|"ai","fromDevice":"macbook-pro",
+"fromUser":"tndnjstl@","addr":"100.127.226.94","client":ClientInfo,"viewOnly":false,"relayed":true,"start":ms,"end":ms|없음,"active":false}`
+— 서버가 `history.jsonl` 에 남긴다 (5000건 상한, 커지면 다시 씀). 에이전트가 끊긴 동안의 기록은 에이전트가 모아 뒀다 다시 붙으면 보낸다.
+
+TURN 자격은 TURN REST 방식: username = 만료 시각(유닉스 초), credential = base64(HMAC-SHA1(서버 비밀키, username)), realm `taildesk`, 유효 3일.
+비밀키는 서버 데이터 폴더 `turn-secret` (저장소에 없음). 테일넷·루프백이 아닌 상대로는 할당·중계하지 않는다.
+
+### 6.2 서버 경유 시그널링 — `GET /ws/{기기}` (WebSocket)
+
+`{기기}` = DeviceInfo 의 `id`, 또는 기기 이름·MagicDNS 이름·IP (`이름:포트` 도). 메시지는 **1장과 똑같다** (hello → welcome → offer …).
+서버는 `tailscale whois` 로 접속자를 확인해 에이전트에 넘기고(세션의 device/user), 에이전트의 상시 연결로 메시지를 그대로 중계한다.
+대상 에이전트가 서버에 없으면 `{"t":"error","message":"…"}` 후 닫음. 영상·데이터채널은 여전히 WebRTC(직접 또는 TURN).
+
+웹 클라이언트의 연결 순서(설정 '연결 방식' = 자동): 에이전트 `/ws` 로 먼저 → 3초 안에 `welcome` 이 없거나 협상 전에 끊기면 서버 `/ws/{기기}`.
+ICE 서버는 서버의 `/api/ice` (서버가 없으면 빈 목록). 'TURN 릴레이 강제' 면 처음부터 서버 경유 + `iceTransportPolicy: "relay"`.
+
+### 6.3 에이전트 ↔ 서버 — `GET /agent` (WebSocket, 에이전트가 붙음)
+
+에이전트 설정 `server` (기본 `http://100.115.34.104:47900`; 환경 변수 `TAILDESK_SERVER` > 설정 파일 `config.json` 의 `"server"`;
+빈 문자열이면 끔). 설정 파일: 윈도우 `%ProgramData%\TailDesk\config.json`, 맥 `~/Library/Application Support/TailDesk/config.json`.
+
+```
+에이전트 → {"t":"register","host":HostInfo,"port":47800,"version":"0.1.0","protocol":1}
+서버 → {"t":"welcome","server":ServerInfo,"id":"100.126.63.121","ice":IceConfig}
+에이전트 → {"t":"host","host":HostInfo}                 (바뀌면 + 30초마다 = 하트비트)
+에이전트 → {"t":"sessionStart","session":SessionInfo} / {"t":"sessionEnd","session":SessionInfo,"at":ms}
+서버 → {"t":"ice","ice":IceConfig}                       (6시간마다 새 자격)
+서버 → {"t":"open","sid":"r-…","addr":"100.x","device":"macbook-pro","user":"tndnjstl@"}   (클라가 /ws/{기기} 로 붙음)
+서버 → {"t":"sig","sid":"r-…","data":"<ClientSignal JSON>"}  /  에이전트 → {"t":"sig","sid":"r-…","data":"<AgentSignal JSON>"}
+에이전트 → {"t":"ping","sid":"r-…"} → 서버 {"t":"pong","sid":"r-…"} (클라 연결이 살아 있으면)
+양쪽 → {"t":"close","sid":"r-…"}                        (중계 세션 끝)
+서버 → {"t":"kick","req":1,"id":"s-…","by":"macbook-pro(tndnjstl@)"} → 에이전트 {"t":"kickResult","req":1,"ok":true}
+```
+
+- 서버는 15초마다 WebSocket ping, 45초 동안 아무것도 안 오면 끊는다. 에이전트는 끊기면 1초→60초 지수 백오프로 다시 붙는다 (10초 넘게 붙어 있었으면 1초부터 — 서버 재시작 뒤 곧바로 복구).
+- 에이전트는 서버에 붙어 있을 때만 TURN(UDP) 을 ICE 서버로 쓴다. 서버가 없어도 직접 접속(1장)은 그대로 된다.

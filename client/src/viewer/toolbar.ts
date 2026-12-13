@@ -1,4 +1,5 @@
 // 뷰어 도구 막대 (상단 가운데, 자동 숨김) + 패널(화면·클립보드·파일·특수키·품질·세션·원격 동작).
+// 터치 화면(폰·태블릿)에선 상단 막대 대신 늘 보이는 둥근 메뉴 버튼(끌어서 옮길 수 있음) → 아래에서 올라오는 메뉴.
 // 에이전트가 features 를 알려 주면 파일 버튼은 원격 파일 관리자를, 채팅·원격 동작 버튼은 그 기능을 연다.
 import { confirmButton, sessionLabel } from '../dashboard';
 import { copyText, h, sinceText, svg, toast } from '../dom';
@@ -36,6 +37,28 @@ function presetOf(q: Quality | null): string | undefined {
   if (q.auto) return 'auto';
   return PRESETS.find((p) => !p.q.auto && p.q.maxBitrate === q.maxBitrate && p.q.maxFps === q.maxFps && Math.abs(p.q.scale - q.scale) < 0.01)?.id;
 }
+/** 터치 메뉴(아래 시트)에 보일 항목: 도구 막대 버튼 id 와 이름 */
+const SHEET_ITEMS: [string, string][] = [
+  ['kbd', '키보드'],
+  ['softbar', '특수키 줄'],
+  ['keys', '단축키'],
+  ['touchMode', '터치 방식'],
+  ['viewOnly', '보기 전용'],
+  ['displays', '화면 선택'],
+  ['zoom', '확대 해제'],
+  ['clipboard', '클립보드'],
+  ['audio', '소리'],
+  ['files', '파일'],
+  ['chat', '채팅'],
+  ['record', '녹화'],
+  ['actions', '원격 동작'],
+  ['quality', '화질'],
+  ['sessions', '접속 세션'],
+  ['stats', '통계'],
+  ['settings', '설정'],
+  ['fullscreen', '전체 화면'],
+];
+const FAB_KEY = 'taildesk.fab';
 
 interface KeyItem {
   label: string;
@@ -93,6 +116,10 @@ export class Toolbar {
   private imageInput: HTMLInputElement;
   private cleanups: (() => void)[] = [];
   private panelSig = '';
+  private fab: HTMLButtonElement;
+  private sheet: HTMLElement;
+  private sheetGrid: HTMLElement;
+  private sheetHead: HTMLElement;
 
   constructor(private v: Viewer) {
     this.dot = h('span.dot');
@@ -211,7 +238,36 @@ export class Toolbar {
     this.wrap.addEventListener('pointerleave', (e) => {
       if (e.pointerType === 'mouse') this.scheduleHide(1200);
     });
-    v.el.append(this.wrap, this.panel, this.fileInput, this.imageInput);
+    // 터치 화면: 늘 보이는 메뉴 버튼 + 아래 시트
+    this.fab = h('button.tb-fab', { type: 'button', 'aria-label': '메뉴 열기', title: '메뉴' }, svg(I.menu), h('span.tb-fab-dot', { hidden: true })) as HTMLButtonElement;
+    this.setupFab();
+    this.sheetHead = h('div.sheet-head');
+    this.sheetGrid = h('div.sheet-grid');
+    const sheetBox = h(
+      'div.sheet-box',
+      { role: 'dialog', 'aria-label': '원격 제어 메뉴' },
+      h('div.sheet-grip'),
+      this.sheetHead,
+      this.sheetGrid,
+      h(
+        'button.sheet-disconnect',
+        {
+          type: 'button',
+          onclick: () => {
+            this.closeSheet();
+            v.disconnect();
+          },
+        },
+        svg(I.power),
+        '연결 끊기',
+      ),
+    );
+    this.sheet = h('div.sheet', { hidden: true }, sheetBox);
+    this.sheet.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      if (e.target === this.sheet) this.closeSheet();
+    });
+    v.el.append(this.wrap, this.panel, this.fileInput, this.imageInput, this.fab, this.sheet);
 
     // 화면 위쪽 가장자리로 마우스를 올리면 나타남
     const onMove = (e: PointerEvent) => {
@@ -223,6 +279,7 @@ export class Toolbar {
     this.cleanups.push(() => window.removeEventListener('pointermove', onMove));
     // 화면을 누르면 패널 닫기
     const onStageDown = () => {
+      if (!this.sheet.hidden) this.closeSheet();
       if (this.open) this.closePanel();
       if (!this.pinned) this.scheduleHide(v.touchUi ? 0 : 400);
     };
@@ -254,6 +311,164 @@ export class Toolbar {
     // 처음엔 잠깐 보여 줘서 위치를 알게 함
     this.update();
     this.scheduleHide(3500);
+  }
+
+  /** 메뉴 버튼: 탭하면 시트, 끌면 위치 이동(가장자리에 붙고 저장) */
+  private setupFab(): void {
+    const fab = this.fab;
+    // x·y = 0~1 비율 (버튼이 화면 밖으로 나가지 않게 가장자리 6px 안쪽에서)
+    const place = (xr: number, yr: number) => {
+      const x = Math.min(1, Math.max(0, xr));
+      const y = Math.min(1, Math.max(0, yr));
+      fab.style.left = `calc((100% - 64px) * ${x} + 6px)`;
+      fab.style.top = `calc((100% - 64px - var(--softbar-h) - var(--kb-offset)) * ${y} + 6px)`;
+    };
+    const ratio = (e: PointerEvent) => {
+      const r = this.v.el.getBoundingClientRect();
+      return { x: (e.clientX - r.left - 32) / Math.max(1, r.width - 64), y: (e.clientY - r.top - 32) / Math.max(1, r.height - 64) };
+    };
+    try {
+      const p = JSON.parse(localStorage.getItem(FAB_KEY) || 'null');
+      if (p && typeof p.x === 'number' && typeof p.y === 'number') place(p.x, p.y);
+      else place(1, 0.3);
+    } catch {
+      place(1, 0.3);
+    }
+    let start: { x: number; y: number; id: number } | null = null;
+    let dragged = false;
+    fab.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      start = { x: e.clientX, y: e.clientY, id: e.pointerId };
+      dragged = false;
+      try {
+        fab.setPointerCapture(e.pointerId);
+      } catch {
+        /* 무시 */
+      }
+      fab.classList.add('held');
+    });
+    fab.addEventListener('pointermove', (e) => {
+      if (!start || e.pointerId !== start.id) return;
+      if (!dragged && Math.hypot(e.clientX - start.x, e.clientY - start.y) < 10) return;
+      dragged = true;
+      const p = ratio(e);
+      place(p.x, p.y);
+    });
+    const end = (e: PointerEvent, cancel: boolean) => {
+      if (!start || e.pointerId !== start.id) return;
+      start = null;
+      fab.classList.remove('held');
+      if (dragged) {
+        // 가까운 왼쪽/오른쪽 가장자리에 붙임
+        const p = ratio(e);
+        const x = p.x < 0.5 ? 0 : 1;
+        const y = Math.min(1, Math.max(0, p.y));
+        place(x, y);
+        try {
+          localStorage.setItem(FAB_KEY, JSON.stringify({ x, y }));
+        } catch {
+          /* 무시 */
+        }
+      } else if (!cancel) this.toggleSheet();
+    };
+    fab.addEventListener('pointerup', (e) => end(e, false));
+    fab.addEventListener('pointercancel', (e) => end(e, true));
+    fab.addEventListener('click', (e) => {
+      e.stopPropagation();
+      // 키보드(접근성)로 누른 경우 — 포인터로 누른 건 pointerup 에서 처리
+      if ((e as PointerEvent).pointerType === '' || e.detail === 0) this.toggleSheet();
+    });
+  }
+
+  private toggleSheet(): void {
+    if (this.sheet.hidden) this.openSheet();
+    else this.closeSheet();
+  }
+
+  private openSheet(): void {
+    if (this.open) this.closePanel();
+    this.renderSheet();
+    this.sheet.hidden = false;
+    this.fab.classList.add('active');
+  }
+
+  closeSheet(): void {
+    if (this.sheet.hidden) return;
+    this.sheet.hidden = true;
+    this.fab.classList.remove('active');
+  }
+
+  /** 시트 내용: 도구 막대 버튼의 지금 상태(아이콘·켜짐·숨김·배지)를 그대로 옮김 */
+  private renderSheet(): void {
+    const v = this.v;
+    const s = v.session.status;
+    const rtt = s === 'connected' && v.stats.rtt ? ` · ${Math.round(v.stats.rtt)}ms` : '';
+    const state = s === 'connected' ? (v.viewOnly ? '보기 전용' : '조작 중') : s === 'kicked' ? '끊김' : '연결 중';
+    this.sheetHead.replaceChildren(
+      h('span', { class: `dot ${s === 'connected' ? 'on' : s === 'kicked' ? 'bad' : 'wait'}` }),
+      h('span.sheet-host', null, v.hostInfo?.name || v.key),
+      h('span.sheet-state', null, state + rtt),
+      h(
+        'button.sheet-close',
+        {
+          type: 'button',
+          'aria-label': '메뉴 닫기',
+          onclick: () => this.closeSheet(),
+        },
+        svg(I.x),
+      ),
+    );
+    const label = (id: string, base: string): string => {
+      switch (id) {
+        case 'viewOnly':
+          return v.viewOnly ? '조작하기' : '보기 전용';
+        case 'touchMode':
+          return settings().touchMode === 'trackpad' ? '트랙패드 모드' : '직접 터치 모드';
+        case 'record':
+          return v.recorder.active ? `녹화 중지 ${v.recorder.elapsedText()}` : '녹화';
+        case 'audio': {
+          const au = v.audioUi();
+          return !au.available ? '소리 없음' : au.blocked ? '소리 재생 허용' : au.on ? '소리 끄기' : '소리 켜기';
+        }
+        case 'softbar':
+          return v.softkeys?.barShown ? '특수키 줄 숨김' : '특수키 줄';
+        case 'kbd':
+          return v.softkeys?.imeFocused() ? '키보드 닫기' : '키보드';
+        case 'fullscreen':
+          return document.fullscreenElement ? '전체 화면 끝' : base;
+        default:
+          return base;
+      }
+    };
+    const items: HTMLElement[] = [];
+    for (const [id, base] of SHEET_ITEMS) {
+      const src = this.btn[id];
+      if (!src) continue;
+      // 터치에서도 의미 있는 항목만 (touch 전용 버튼은 데스크톱 막대에선 숨겨져 있어도 시트엔 보임)
+      const touchOnly = id === 'kbd' || id === 'softbar' || id === 'touchMode';
+      if (src.hidden && !touchOnly) continue;
+      const icon = src.querySelector('svg')?.cloneNode(true) ?? svg(I.more);
+      const badgeSrc = src.querySelector('.tb-count, .tb-dot') as HTMLElement | null;
+      const badge = badgeSrc && !badgeSrc.hidden ? h('span.sheet-badge', null, badgeSrc.textContent || '') : null;
+      const item = h(
+        'button.sheet-item',
+        { type: 'button', 'data-id': id, disabled: src.disabled },
+        h('span.sheet-ic', null, icon, badge),
+        h('span.sheet-label', null, label(id, base)),
+      ) as HTMLButtonElement;
+      item.classList.toggle('on', src.classList.contains('on') || src.classList.contains('active') || src.classList.contains('rec-on'));
+      item.classList.toggle('alert', src.classList.contains('alert'));
+      // 키보드는 이 탭 안에서 입력칸에 포커스를 줘야 뜬다 → 포커스를 뺏지 않게 pointerdown 기본 동작 막기
+      item.addEventListener('pointerdown', (e) => e.preventDefault());
+      item.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.closeSheet();
+        src.click();
+      });
+      items.push(item);
+    }
+    this.sheetGrid.replaceChildren(...items);
   }
 
   destroy(): void {
@@ -396,6 +611,11 @@ export class Toolbar {
     b.actions.disabled = v.viewOnly;
     b.actions.classList.toggle('alert', !!v.inputBlocked);
     this.wrap.classList.toggle('open', this.shown || !!this.open || this.pinned);
+    this.fab.hidden = !v.touchUi;
+    if (!v.touchUi) this.closeSheet();
+    const fabDot = this.fab.querySelector('.tb-fab-dot') as HTMLElement | null;
+    if (fabDot) fabDot.hidden = !(v.chat.unread || others > 0 || v.remoteClipUnread || v.clipImages.unread);
+    if (!this.sheet.hidden) this.renderSheet();
     if (this.open && this.open !== 'files' && this.open !== 'clipboard') {
       // 내용이 바뀐 경우에만 다시 그림 (끊기 버튼의 '정말?' 상태 유지)
       const sig = this.sigFor(this.open);

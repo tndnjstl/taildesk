@@ -31,6 +31,8 @@ use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
+use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
 use webrtc::interceptor::registry::Registry;
 use webrtc::interceptor::stream_info::StreamInfo;
 use webrtc::interceptor::{Attributes, Interceptor, InterceptorBuilder, RTCPReader, RTCPWriter, RTPReader, RTPWriter};
@@ -73,6 +75,10 @@ pub struct Options {
     pub loss: Option<LossPlan>,
     /// 받은 RTCP(에이전트의 SR)를 이만큼 늦게 처리 → 에이전트가 RR 로 재는 RTT 가 그만큼 늘어난다 (지연 흉내, 0 = 안 함)
     pub rtcp_delay_ms: u64,
+    /// ICE 서버 (TailDesk 서버 `/api/ice` 의 TURN 등). 비어 있으면 테일넷 직접 연결만
+    pub ice_servers: Vec<taildesk_proto::server::IceServer>,
+    /// TURN 릴레이 후보만 쓰기 (`iceTransportPolicy = relay` 와 같음)
+    pub relay_only: bool,
     /// 연결되면 차례로 실행할 단계 (파일 관리자·채팅·원격 동작 시험). 다 끝나면 일찍 끝낸다
     pub script: Vec<Step>,
 }
@@ -131,6 +137,8 @@ impl Default for Options {
             audio: false,
             loss: None,
             rtcp_delay_ms: 0,
+            ice_servers: vec![],
+            relay_only: false,
             script: Vec::new(),
         }
     }
@@ -171,6 +179,8 @@ pub struct Report {
     pub injected_drops: u64,
     /// 받은 media 상태 (받은 시각 ms, 상태) — 자동 화질 목표 변화 기록
     pub media: Vec<(u64, MediaStatus)>,
+    /// 이 클라가 만든 ICE 후보 종류 (host / srflx / relay …, 만든 순서)
+    pub local_candidates: Vec<String>,
     /// 받은 fs 응답 (순서대로)
     pub fs: Vec<FsResponse>,
     /// 내려받은 데이터 (요청 id → 바이트)
@@ -704,7 +714,16 @@ pub async fn run(opts: Options) -> anyhow::Result<Report> {
     s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
     s.set_include_loopback_candidate(true);
     let api = APIBuilder::new().with_media_engine(m).with_interceptor_registry(reg).with_setting_engine(s).build();
-    let pc = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
+    let cfg = RTCConfiguration {
+        ice_servers: opts
+            .ice_servers
+            .iter()
+            .map(|s| RTCIceServer { urls: s.urls.clone(), username: s.username.clone(), credential: s.credential.clone() })
+            .collect(),
+        ice_transport_policy: if opts.relay_only { RTCIceTransportPolicy::Relay } else { RTCIceTransportPolicy::All },
+        ..Default::default()
+    };
+    let pc = Arc::new(api.new_peer_connection(cfg).await?);
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
     {
@@ -878,6 +897,9 @@ pub async fn run(opts: Options) -> anyhow::Result<Report> {
                 let Some(ev) = ev else { break };
                 match ev {
                     Ev::LocalIce(c) => {
+                        if let Some(typ) = c.candidate.split_whitespace().skip_while(|w| *w != "typ").nth(1) {
+                            lock(&rep).local_candidates.push(typ.to_string());
+                        }
                         let sig = ClientSignal::Ice { candidate: IceCandidate {
                             candidate: c.candidate,
                             sdp_mid: c.sdp_mid,

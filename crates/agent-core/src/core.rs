@@ -120,6 +120,8 @@ pub struct Core {
     pub ts: Tailscale,
     pub api: API,
     pub video: Arc<TrackLocalStaticSample>,
+    /// TailDesk 서버 연결 상태 (TURN 자격 등). 서버를 안 쓰면 비어 있음.
+    pub link: crate::link::Shared,
     cmd: mpsc::UnboundedSender<DesktopCommand>,
     st: Mutex<State>,
     pending: Mutex<HashMap<u64, oneshot::Sender<DesktopEvent>>>,
@@ -151,6 +153,7 @@ impl Core {
             ts,
             api,
             video: crate::rtc::video_track(),
+            link: Default::default(),
             cmd,
             st: Mutex::new(State {
                 host,
@@ -287,7 +290,10 @@ impl Core {
         for (id, v) in &st.viewers {
             let _ = v.tx.send(SessionMsg::Control(AgentControl::Sessions { list: list.clone(), self_id: id.clone() }));
         }
-        self.send(DesktopCommand::Banner { sessions: list });
+        self.send(DesktopCommand::Banner { sessions: list.clone() });
+        drop(st);
+        // TailDesk 서버 접속 기록 (서버를 안 쓰면 아무것도 안 함)
+        self.link.sessions_changed(list);
     }
 
     pub fn broadcast(&self, msg: AgentControl) {

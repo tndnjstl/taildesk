@@ -153,7 +153,7 @@ fn service_body() -> anyhow::Result<()> {
         };
         #[cfg(feature = "core")]
         let core = {
-            let cfg = taildesk_agent_core::AgentConfig { os: "windows".into(), os_version, ..Default::default() };
+            let cfg = taildesk_agent_core::AgentConfig { os: "windows".into(), os_version, server: taildesk_agent_core::settings::server(), ..Default::default() };
             let link = taildesk_agent_core::DesktopLink { commands: cmd_tx, events: ev_rx };
             tokio::spawn(taildesk_agent_core::run(cfg, link, shutdown))
         };

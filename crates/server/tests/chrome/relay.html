@@ -1,0 +1,85 @@
+<!doctype html>
+<!--
+  tests/chrome_relay.rs 가 headless 크롬으로 여는 최소 시청 페이지 (TailDesk 서버 경유).
+  ?ws=ws://서버:47900/ws/{기기}   서버 경유 시그널링 주소
+  &ice=http://서버:47900          있으면 /api/ice 의 TURN 자격을 쓴다
+  &policy=relay                   iceTransportPolicy (relay = TURN 릴레이만)
+  결과는 console.log("TAILDESK_RESULT " + JSON) 한 줄 (크롬 --enable-logging=stderr 로 시험이 읽음).
+-->
+<meta charset="utf-8">
+<video id="v" autoplay muted playsinline></video>
+<script>
+const q = new URLSearchParams(location.search);
+const out = { policy: q.get('policy') || 'all', iceServers: 0, welcome: false, pcState: null, dtlsState: null, localType: null, remoteType: null, remoteAddr: null, framesDecoded: 0, width: 0, height: 0, control: 0, errors: [] };
+let done = false;
+let ws = null;
+function finish() {
+  if (done) return;
+  done = true;
+  console.log('TAILDESK_RESULT ' + JSON.stringify(out));
+  try { ws.send(JSON.stringify({ t: 'bye' })); } catch (e) {}
+}
+setTimeout(finish, 25000);
+
+async function main() {
+  let iceServers = [];
+  if (q.get('ice')) {
+    const r = await fetch(q.get('ice') + '/api/ice', { cache: 'no-store' });
+    iceServers = (await r.json()).iceServers || [];
+  }
+  out.iceServers = iceServers.length;
+  const pc = new RTCPeerConnection({ iceServers, iceTransportPolicy: out.policy === 'relay' ? 'relay' : 'all' });
+  ws = new WebSocket(q.get('ws'));
+  pc.onconnectionstatechange = () => { out.pcState = pc.connectionState; if (pc.connectionState === 'failed') { out.errors.push('pc failed'); finish(); } };
+  pc.onicecandidate = (e) => {
+    if (e.candidate && e.candidate.candidate) {
+      const c = e.candidate;
+      ws.send(JSON.stringify({ t: 'ice', candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex, usernameFragment: c.usernameFragment } }));
+    }
+  };
+  pc.ontrack = (e) => { document.getElementById('v').srcObject = e.streams[0] || new MediaStream([e.track]); };
+  pc.ondatachannel = (e) => { if (e.channel.label === 'control') e.channel.onmessage = () => out.control++; };
+  ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', client: { name: 'chrome-relay', platform: 'test', app: 'web' }, viewOnly: true, version: 1 }));
+  ws.onerror = () => { out.errors.push('websocket error'); finish(); };
+  ws.onmessage = async (m) => {
+    const s = JSON.parse(m.data);
+    try {
+      if (s.t === 'welcome') out.welcome = true;
+      else if (s.t === 'offer') {
+        await pc.setRemoteDescription({ type: 'offer', sdp: s.sdp });
+        await pc.setLocalDescription(await pc.createAnswer());
+        ws.send(JSON.stringify({ t: 'answer', sdp: pc.localDescription.sdp }));
+      } else if (s.t === 'ice') {
+        await pc.addIceCandidate(s.candidate);
+      } else if (s.t === 'kicked' || s.t === 'error') {
+        out.errors.push(s.t + ': ' + (s.reason || s.message));
+        finish();
+      }
+    } catch (e) {
+      out.errors.push(String(e));
+    }
+  };
+  setInterval(async () => {
+    if (done) return;
+    const st = await pc.getStats();
+    const byId = new Map();
+    st.forEach((r) => byId.set(r.id, r));
+    st.forEach((r) => {
+      if (r.type === 'transport') {
+        out.dtlsState = r.dtlsState;
+        const pair = byId.get(r.selectedCandidatePairId);
+        if (pair) {
+          const l = byId.get(pair.localCandidateId);
+          const rc = byId.get(pair.remoteCandidateId);
+          out.localType = l ? l.candidateType : null;
+          out.remoteType = rc ? rc.candidateType : null;
+          out.remoteAddr = rc ? (rc.address || rc.ip) + ':' + rc.port : null;
+        }
+      }
+      if (r.type === 'inbound-rtp' && r.kind === 'video') { out.framesDecoded = r.framesDecoded || 0; out.width = r.frameWidth || 0; out.height = r.frameHeight || 0; }
+    });
+    if (out.framesDecoded >= 10 && out.control > 0 && out.localType) finish();
+  }, 250);
+}
+main().catch((e) => { out.errors.push(String(e)); finish(); });
+</script>

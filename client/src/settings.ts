@@ -1,6 +1,7 @@
 // 사용자 설정 (localStorage) + 설정 패널 UI.
 import { h } from './dom';
 import { isMac, isTouchPrimary } from './env';
+import { serverSettingsRows } from './server';
 
 export interface Settings {
   /** 맥 Cmd → 원격 Ctrl. auto = 로컬이 맥이고 원격이 윈도우일 때 켬 */
@@ -232,5 +233,6 @@ export function settingsPanel(remoteOs?: string): HTMLElement {
         ],
       ),
     ),
+    ...serverSettingsRows(),
   );
 }
