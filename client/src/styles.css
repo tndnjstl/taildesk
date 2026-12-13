@@ -2393,3 +2393,247 @@ body.softbar-on .toasts {
     height: 36px;
   }
 }
+
+/* ── 터치 화면: 상단 막대 대신 늘 보이는 메뉴 버튼 + 아래에서 올라오는 메뉴 ── */
+.touch-ui .tb-wrap {
+  display: none;
+}
+
+.tb-fab {
+  position: absolute;
+  z-index: 22;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(30, 36, 48, 0.82);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(8px);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  opacity: 0.78;
+  transition: opacity 0.15s, transform 0.15s, background 0.15s;
+  padding: 0;
+}
+
+.tb-fab[hidden] {
+  display: none;
+}
+
+.tb-fab .ic {
+  width: 24px;
+  height: 24px;
+}
+
+.tb-fab.held,
+.tb-fab.active {
+  opacity: 1;
+  background: var(--accent-2);
+  transform: scale(1.06);
+}
+
+.tb-fab-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--bad);
+  border: 2px solid rgba(30, 36, 48, 0.9);
+}
+
+.sheet {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.38);
+  touch-action: none;
+}
+
+.sheet[hidden] {
+  display: none;
+}
+
+.sheet-box {
+  width: min(560px, 100%);
+  max-height: 82%;
+  overflow: auto;
+  padding: 6px max(14px, env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  border-radius: 20px 20px 0 0;
+  border: 1px solid var(--line2);
+  border-bottom: 0;
+  background: rgba(20, 24, 32, 0.98);
+  box-shadow: var(--shadow);
+  touch-action: pan-y;
+  animation: sheet-up 0.18s ease-out;
+}
+
+@keyframes sheet-up {
+  from {
+    transform: translateY(40px);
+    opacity: 0;
+  }
+}
+
+.sheet-grip {
+  width: 40px;
+  height: 4px;
+  margin: 4px auto 10px;
+  border-radius: 2px;
+  background: var(--line2);
+}
+
+.sheet-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px 12px;
+}
+
+.sheet-host {
+  font-size: 16px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sheet-state {
+  flex: 1;
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.sheet-close {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 0;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+
+.sheet-close .ic {
+  width: 18px;
+  height: 18px;
+}
+
+.sheet-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.sheet-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  min-height: 74px;
+  padding: 12px 2px 10px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+  text-align: center;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.sheet-item:active {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.sheet-item .ic {
+  width: 24px;
+  height: 24px;
+}
+
+.sheet-item.on {
+  border-color: rgba(79, 140, 255, 0.35);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sheet-item.alert {
+  color: var(--bad);
+}
+
+.sheet-item:disabled {
+  opacity: 0.4;
+}
+
+.sheet-ic {
+  position: relative;
+  display: grid;
+  place-items: center;
+}
+
+.sheet-badge {
+  position: absolute;
+  top: -6px;
+  right: -12px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--bad);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+
+.sheet-badge:empty {
+  top: -2px;
+  right: -5px;
+  min-width: 8px;
+  width: 8px;
+  height: 8px;
+  padding: 0;
+}
+
+.sheet-disconnect {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  height: 50px;
+  margin-top: 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(239, 93, 93, 0.4);
+  background: rgba(239, 93, 93, 0.12);
+  color: var(--bad);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.sheet-disconnect .ic {
+  width: 20px;
+  height: 20px;
+}
+
+/* 터치 화면에선 패널(단축키·화질·세션 등)도 아래쪽에 */
+.touch-ui .panel {
+  top: auto;
+  bottom: calc(var(--softbar-h) + var(--kb-offset) + 10px + env(safe-area-inset-bottom));
+  max-height: calc(72% - var(--softbar-h) - var(--kb-offset));
+}
