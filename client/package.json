@@ -1,0 +1,17 @@
+{
+  "name": "taildesk-client",
+  "private": true,
+  "version": "0.1.0",
+  "description": "TailDesk 웹 클라이언트 (에이전트 내장·맥/윈도우/안드로이드 앱 공용)",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  }
+}

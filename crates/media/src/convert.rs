@@ -36,6 +36,22 @@ pub fn scale_bgra(src: &[u8], width: usize, height: usize, stride: usize, dw: us
         }
         return Ok(out);
     }
+    // 정확히 절반: 2x2 평균 빠른 경로
+    if dw * 2 == width && dh * 2 == height {
+        for y in 0..dh {
+            let l0 = &src[(2 * y) * stride..(2 * y) * stride + width * 4];
+            let l1 = &src[(2 * y + 1) * stride..(2 * y + 1) * stride + width * 4];
+            let row = &mut out[y * dw * 4..(y + 1) * dw * 4];
+            for (x, o) in row.chunks_exact_mut(4).enumerate() {
+                let i = x * 8;
+                for c in 0..4 {
+                    let s = l0[i + c] as u32 + l0[i + 4 + c] as u32 + l1[i + c] as u32 + l1[i + 4 + c] as u32;
+                    o[c] = ((s + 2) >> 2) as u8;
+                }
+            }
+        }
+        return Ok(out);
+    }
     // 각 출력 열/행이 덮는 원본 범위 [a, b)
     let xr: Vec<(usize, usize)> = (0..dw)
         .map(|x| {

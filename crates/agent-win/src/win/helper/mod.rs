@@ -1,0 +1,196 @@
+//! 데스크톱 백엔드 (헬퍼 프로세스, 또는 `run` 모드에선 같은 프로세스).
+//!
+//! 스레드:
+//! - capture : 입력 데스크톱 추적, DXGI/GDI 캡처, 커서, 상태·화면 목록 (+ encoder 스레드)
+//! - input   : SendInput (입력 데스크톱 추적)
+//! - ui      : 배너 창 + 클립보드 (winsta0\default)
+//!
+//! 명령은 [`Backend::handle`] 로 들어오고, 이벤트는 [`EventTx`] 로 나간다.
+
+pub mod capture;
+pub mod cursor;
+pub mod desk;
+pub mod displays;
+pub mod gpu;
+pub mod input;
+pub mod ui;
+
+use std::sync::atomic::AtomicU32;
+use std::sync::mpsc;
+use std::sync::{Arc, RwLock};
+
+use taildesk_proto::{DesktopCommand, DesktopEvent, DisplayInfo, InputEvent};
+use tokio::sync::mpsc::UnboundedSender;
+
+pub type EventTx = UnboundedSender<DesktopEvent>;
+
+/// 스레드 사이 공유 상태
+#[derive(Default)]
+pub struct Shared {
+    pub displays: RwLock<Vec<DisplayInfo>>,
+    pub current: AtomicU32,
+}
+
+pub struct Backend {
+    events: EventTx,
+    cap: mpsc::Sender<capture::CapCmd>,
+    input: mpsc::Sender<input::InputCmd>,
+    ui: ui::UiHandle,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    /// run 모드: SAS·다운로드 폴더도 여기서 처리
+    in_process: bool,
+}
+
+/// 프로세스를 Per-Monitor-V2 DPI 인식으로 (물리 픽셀 좌표). 창을 만들기 전에 불러야 한다.
+pub fn set_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+impl Backend {
+    pub fn start(events: EventTx, in_process: bool) -> Backend {
+        let shared = Arc::new(Shared::default());
+        let (ctx, crx) = mpsc::channel();
+        let (itx, irx) = mpsc::channel();
+        let ui = ui::spawn(events.clone());
+        let t1 = capture::spawn(events.clone(), shared.clone(), crx);
+        let t2 = input::spawn(shared, irx);
+        Backend { events, cap: ctx, input: itx, ui, threads: vec![t1, t2], in_process }
+    }
+
+    pub fn handle(&self, cmd: DesktopCommand) {
+        use capture::CapCmd;
+        #[allow(unreachable_patterns)]
+        match cmd {
+            DesktopCommand::StartStream => self.cap(CapCmd::StartStream),
+            DesktopCommand::StopStream => self.cap(CapCmd::StopStream),
+            DesktopCommand::KeyFrame => self.cap(CapCmd::KeyFrame),
+            DesktopCommand::SetDisplay { id } => self.cap(CapCmd::SetDisplay(id)),
+            DesktopCommand::SetEncoding(p) => self.cap(CapCmd::SetEncoding(p)),
+            DesktopCommand::Screenshot { req, display, scale, format, quality } => {
+                self.cap(CapCmd::Screenshot { req, display, scale, format, quality })
+            }
+            DesktopCommand::Input { display, event } => {
+                if matches!(event, InputEvent::Sas) && !self.in_process {
+                    tracing::debug!("SAS 는 서비스가 처리");
+                    return;
+                }
+                let _ = self.input.send(input::InputCmd::Event { display, event });
+            }
+            DesktopCommand::SetClipboard { text } => self.ui.send(ui::UiCmd::SetClipboard(text)),
+            DesktopCommand::GetClipboard { req } => self.ui.send(ui::UiCmd::GetClipboard(req)),
+            DesktopCommand::Banner { sessions } => self.ui.send(ui::UiCmd::Banner(sessions)),
+            DesktopCommand::GetDownloadDir { req } => {
+                let path = if self.in_process {
+                    crate::win::session::known_downloads(None)
+                } else {
+                    Some(crate::win::session::console_download_dir())
+                };
+                let _ = self.events.send(DesktopEvent::DownloadDir { req, path });
+            }
+            DesktopCommand::Shutdown => {}
+            _ => tracing::debug!("모르는 명령 무시"),
+        }
+    }
+
+    fn cap(&self, c: capture::CapCmd) {
+        let _ = self.cap.send(c);
+    }
+
+    /// 배너 숨기고 모든 스레드 정리 (눌린 키 떼기 포함)
+    pub fn stop(mut self) {
+        self.ui.send(ui::UiCmd::Banner(Vec::new()));
+        let _ = self.input.send(input::InputCmd::Quit);
+        let _ = self.cap.send(capture::CapCmd::Quit);
+        self.ui.send(ui::UiCmd::Quit);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+// ---------------- 헬퍼 프로세스 (파이프) ----------------
+
+/// `taildesk-agent helper --pipe <이름>`: 서비스 파이프에 붙어 명령을 받고 이벤트를 보낸다.
+/// 파이프가 끊기면 정리하고 끝난다.
+pub fn helper_main(pipe: &str) -> anyhow::Result<()> {
+    use taildesk_proto::ipc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    set_dpi_awareness();
+    // 비정상 종료 때 사용자 화면에 오류 대화상자를 띄우지 않음
+    unsafe {
+        use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let session = crate::win::util::current_session_id();
+    tracing::info!("헬퍼 시작: pid {} 세션 {} 파이프 {pipe}", std::process::id(), session);
+    let res: anyhow::Result<()> = rt.block_on(async {
+        let path = format!(r"\\.\pipe\{pipe}");
+        let started = std::time::Instant::now();
+        let client = loop {
+            match ClientOptions::new().open(&path) {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(231) && started.elapsed().as_secs() < 10 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) => anyhow::bail!("파이프 연결 실패: {e}"),
+            }
+        };
+        let (mut rd, mut wr) = tokio::io::split(client);
+        let hello = ipc::HelperHello { session_id: session, pid: std::process::id(), version: env!("CARGO_PKG_VERSION").into() };
+        wr.write_all(&ipc::encode(&hello)?).await?;
+        wr.flush().await?;
+
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<DesktopEvent>();
+        crate::win::logging::set_forward(Some(ev_tx.clone()));
+        let writer = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                let buf = match ipc::encode(&ev) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("encode: {e}");
+                        continue;
+                    }
+                };
+                if wr.write_all(&buf).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let backend = Backend::start(ev_tx.clone(), false);
+        let reason = loop {
+            let mut p = [0u8; 4];
+            if let Err(e) = rd.read_exact(&mut p).await {
+                break format!("파이프 끊김: {e}");
+            }
+            let n = match ipc::frame_len(p) {
+                Ok(n) => n,
+                Err(e) => break format!("잘못된 프레임: {e}"),
+            };
+            let mut body = vec![0u8; n];
+            if let Err(e) = rd.read_exact(&mut body).await {
+                break format!("파이프 끊김: {e}");
+            }
+            match ipc::decode::<taildesk_proto::DesktopCommand>(&body) {
+                Ok(taildesk_proto::DesktopCommand::Shutdown) => break "서비스가 종료 요청".into(),
+                Ok(cmd) => backend.handle(cmd),
+                Err(e) => tracing::warn!("명령 해석 실패(무시): {e}"),
+            }
+        };
+        tracing::info!("헬퍼 종료: {reason}");
+        crate::win::logging::set_forward(None);
+        backend.stop();
+        drop(ev_tx);
+        writer.abort();
+        Ok(())
+    });
+    if let Err(e) = &res {
+        tracing::error!("헬퍼 오류: {e}");
+    }
+    res
+}

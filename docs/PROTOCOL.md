@@ -61,7 +61,7 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
 | `{"t":"cursor","id":"…","png":"<base64>","hx":3,"hy":3,"w":32,"h":32}` | 새 커서 모양 (처음 보는 id) |
 | `{"t":"cursorId","id":"…"}` | 이미 받은 모양으로 바뀜 |
 | `{"t":"cpos","x":0.5,"y":0.5,"vis":true}` | 원격 커서 위치 (0~1) |
-| `{"t":"clip","text":"…"}` | 원격 클립보드 텍스트 바뀜 |
+| `{"t":"clip","text":"…"}` | 원격 클립보드 텍스트 바뀜. control 이 열린 직후에도 지금 클립보드를 한 번 보낸다(60KiB 이하일 때). 메시지 하나는 64KiB 를 넘을 수 없어 더 긴 클립보드는 오지 않는다 |
 | `{"t":"sessions","list":[SessionInfo],"selfId":"s-…"}` | 이 PC 의 모든 세션 (접속 직후 + 바뀔 때) |
 | `{"t":"state","state":DesktopState}` | 로그인 화면/잠금/사용자 전환 등 |
 | `{"t":"quality","maxBitrate":8000000,"maxFps":30,"scale":1.0}` | 적용된 품질 |
@@ -85,7 +85,7 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
 ### 2.3 file
 
 1. 텍스트 `{"t":"begin","id":"f1","name":"a.zip","size":12345}`
-2. 바이너리 메시지 여러 개 (각 ≤ 64KiB). `bufferedAmount` 가 1MiB 넘으면 `bufferedamountlow` 기다리기.
+2. 바이너리 메시지 여러 개 (각 ≤ 60KiB = 61440 바이트 권장. 에이전트는 데이터채널을 detach 해서 메시지 하나 256KiB 까지 받으므로 64KiB 도 괜찮다 — 예전 webrtc-rs 기본 수신 버퍼 65535 바이트에서는 64KiB 메시지가 채널을 닫았다. 에이전트 SDP 에 `a=max-message-size` 가 없으므로 브라우저는 64KiB 까지만 보낸다). `bufferedAmount` 가 1MiB 넘으면 `bufferedamountlow` 기다리기.
 3. 텍스트 `{"t":"end","id":"f1"}` (취소는 `{"t":"cancel","id":"f1"}`)
 4. 결과는 control 의 `fileStatus`. 저장 위치 = 원격 PC 콘솔 사용자의 다운로드 폴더(이름 겹치면 ` (1)`).
 
@@ -98,7 +98,8 @@ JSON 필드는 camelCase, 메시지 종류는 `"t"`.
 {"id":"s-…","kind":"viewer"|"ai","device":"macbook-pro","user":"tndnjstl@github","addr":"100.127.226.94",
  "client":{"name":"…","platform":"macos","app":"web"},"viewOnly":false,"since":1765600000000,"lastActive":1765600000000}
 // DesktopState
-{"desktop":"default"|"winlogon"|"screensaver"|"login"|"unknown","sessionId":1,"user":"mira","locked":false,"capturing":true}
+{"desktop":"default"|"winlogon"|"screensaver"|"login"|"unknown","sessionId":1,"user":"mira","locked":false,"capturing":true,
+ "problems":["화면 기록 권한 없음"]}   // problems: 한국어 문제 문구 목록, 없으면 [] (생략 가능)
 // HostInfo (/api/info, welcome.host)
 {"name":"hp-windows","hostname":"DESKTOP-JOSC2C7","os":"windows","osVersion":"…","version":"0.1.0","protocol":1,
  "tailscaleIps":["100.126.63.121"],"dnsName":"hp-windows.tail….ts.net","displays":[…],"currentDisplay":0,
@@ -157,8 +158,12 @@ interface TaildeskNative {
 ```
 
 - 안드로이드(WebView)는 `addJavascriptInterface` 로 동기 메서드를 노출하므로, 앱이 위 Promise 모양으로 감싸는 JS 를 주입한다.
-- 윈도우 앱은 웹 클라이언트를 `http://127.0.0.1:<포트>` 에서 서빙하고 같은 출처의 `GET /api/peers`(로컬 tailscale) 를 제공한다
-  → 웹 클라이언트는 다리가 없으면 **같은 출처 `/api/peers`** 를 먼저 시도한다.
+- 윈도우 앱(`C:\Program Files\TailDesk\Client\TailDesk.exe`)은 웹 클라이언트를 `http://127.0.0.1:47880`(쓰는 중이면 47881~47889, 그다음 빈 포트)
+  에서 서빙하고 같은 출처의 `GET /api/peers`(로컬 tailscale + 각 기기 /api/info)를 제공한다.
+  다리도 주입한다: `app: "win-app"`, `peers()` = `null`(→ 같은 출처 `/api/peers` 사용), 클립보드 = 로컬 서버 `/__taildesk/clipboard`
+  (Win32 클립보드 직접, 다른 출처 요청 거부). 창마다 생존 신호(SSE)를 세어 창이 모두 닫히면 약 8초 뒤 종료.
+  → 웹 클라이언트는 다리의 `peers()` 가 null 이면 **같은 출처 `/api/peers`** 를 먼저 시도한다.
+- 맥 앱(`/Applications/TailDesk.app`)은 WKWebView + `WKScriptMessageHandlerWithReply` 로 다리 전체(peers = 로컬 `tailscale status --json`)를 제공한다.
 
 웹 클라이언트의 호스트 찾기 순서: ① `taildeskNative.peers()` ② 같은 출처 `/api/peers` ③ 저장된 호스트들의 `/api/peers`
 ④ `taildeskNative.seedHosts()` / 설정에서 직접 입력한 호스트.

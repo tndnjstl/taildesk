@@ -43,9 +43,17 @@ mime_guess = "2"
 ureq = { version = "2", default-features = false, features = ["json"] }
 clap = { version = "4", features = ["derive"] }
 uuid = { version = "1", features = ["v4"] }
+# core 담당 추가: IPv6 전용 소켓(v6only) 바인드, 시험용 WebSocket 클라이언트
+socket2 = "0.6"
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# core 담당 추가: webrtc-dtls 0.11.0 수정본 (크롬 158+ ClientHello 의 X25519MLKEM768 등 모르는 곡선/서명 값 건너뛰기)
+# 원본과 차이는 third_party/webrtc-dtls 안 "TailDesk 패치" 주석 참고
+[patch.crates-io]
+webrtc-dtls = { path = "third_party/webrtc-dtls" }

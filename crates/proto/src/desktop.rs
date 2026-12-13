@@ -38,6 +38,9 @@ pub struct DesktopState {
     pub locked: bool,
     /// 지금 화면을 캡처·송출 중인지
     pub capturing: bool,
+    /// 사용자에게 보여 줄 문제 (한국어 문구, 예 "화면 기록 권한 없음"). 없으면 빈 목록.
+    #[serde(default)]
+    pub problems: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

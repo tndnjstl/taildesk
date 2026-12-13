@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 테일넷 에이전트(http://100.x.y.z:47800, ws://)에 평문으로 접속한다. 암호화는 Tailscale(WireGuard)이 한다. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

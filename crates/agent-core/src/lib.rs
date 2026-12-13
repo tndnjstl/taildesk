@@ -11,13 +11,39 @@
 //! - 내장 웹 클라이언트(`client/dist`) 제공
 //!
 //! 규약은 `taildesk-proto`, 설명은 `docs/PROTOCOL.md`·`docs/DESIGN.md`.
+//!
+//! ## 플랫폼이 지켜야 할 것 (요약)
+//! - 시작하면 [`DesktopEvent::Ready`] → `Displays` → `State` 를 보낸다. (코어는 Ready 를 받으면
+//!   SetEncoding → SetDisplay → Banner → (송출 중이면) StartStream + KeyFrame 을 다시 보낸다)
+//! - `StartStream` ~ `StopStream` 사이에만 `Frame` 을 보낸다 (시청자 0명이면 캡처·인코딩을 멈춰 유휴 CPU ≈ 0).
+//! - 요청형 명령(Screenshot/GetClipboard/GetDownloadDir)은 같은 `req` 로 답한다.
+//! - 코어가 끝날 때 `Banner{[]}` → `StopStream` → `Shutdown` 을 보낸다.
 
 use std::future::Future;
 use std::path::PathBuf;
 
 pub use taildesk_proto as proto;
+
+/// 권장 로그 필터 (`RUST_LOG` 가 없을 때). webrtc-rs 하위 crate 들은 연결을 닫을 때마다
+/// "Failed to close candidate … the agent is closed" 같은 무해한 WARN 을 많이 찍으므로 error 만 남긴다.
+/// 예: `EnvFilter::new(std::env::var("RUST_LOG").unwrap_or_else(|_| taildesk_agent_core::LOG_FILTER.into()))`
+pub const LOG_FILTER: &str = "info,webrtc=error,webrtc_ice=error,webrtc_sctp=error,webrtc_dtls=error,webrtc_srtp=error,webrtc_data=error,webrtc_mdns=error,interceptor=error";
 use taildesk_proto::{DesktopCommand, DesktopEvent};
 use tokio::sync::mpsc;
+
+mod actions;
+mod api;
+mod core;
+mod files;
+pub mod h264;
+mod rtc;
+mod server;
+mod signaling;
+mod sysinfo;
+mod tailscale;
+pub mod testclient;
+pub mod testdesk;
+mod web;
 
 /// 에이전트 설정.
 #[derive(Debug, Clone)]
@@ -42,7 +68,7 @@ impl Default for AgentConfig {
             tailscale_bin: None,
             name: None,
             allow_any_ip: false,
-            os: std::env::consts::OS.replace("macos", "macos"),
+            os: std::env::consts::OS.to_string(),
             os_version: String::new(),
         }
     }
@@ -66,16 +92,9 @@ impl DesktopLink {
 }
 
 /// 에이전트 실행. `shutdown` 이 끝나면 모든 세션에 kicked 를 보내고 정리한 뒤 돌아온다.
+///
+/// 플랫폼 쪽 이벤트 채널이 닫혀도(플랫폼이 죽음) 세션을 정리하고 오류로 돌아온다.
+/// 포트를 열 수 없으면 바로 오류.
 pub async fn run(config: AgentConfig, desktop: DesktopLink, shutdown: impl Future<Output = ()> + Send + 'static) -> anyhow::Result<()> {
-    let _ = (config, desktop, shutdown);
-    todo!("core 담당이 구현")
-}
-
-/// 개발·시험용 가짜 데스크톱 (움직이는 색 막대 + 시계 + 가짜 커서, 입력 로그).
-pub mod testdesk {
-    use super::DesktopLink;
-    /// 가짜 데스크톱을 띄우고 코어에 줄 링크를 돌려준다.
-    pub fn spawn() -> DesktopLink {
-        todo!("core 담당이 구현")
-    }
+    server::run(config, desktop, shutdown).await
 }

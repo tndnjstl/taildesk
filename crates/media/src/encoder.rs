@@ -3,7 +3,7 @@
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Profile, RateControlMode, UsageType,
 };
-use openh264::formats::YUVBuffer;
+use openh264::formats::YUVSlices;
 use openh264::{OpenH264API, Timestamp};
 
 use crate::convert::{bgra_to_i420, even, scale_bgra, scaled_dims};
@@ -38,11 +38,13 @@ pub struct H264Encoder {
     want_idr: bool,
     clock: std::time::Instant,
     last_ts: u64,
+    /// encode_bgra 용 I420 버퍼 (재사용)
+    scratch: Vec<u8>,
 }
 
 impl H264Encoder {
     pub fn new(settings: EncoderSettings) -> Self {
-        Self { settings, enc: None, dims: (0, 0), want_idr: true, clock: std::time::Instant::now(), last_ts: 0 }
+        Self { settings, enc: None, dims: (0, 0), want_idr: true, clock: std::time::Instant::now(), last_ts: 0, scratch: Vec::new() }
     }
 
     pub fn settings(&self) -> EncoderSettings {
@@ -75,6 +77,10 @@ impl H264Encoder {
             .skip_frames(true)
             .adaptive_quantization(false)
             .background_detection(false)
+            // 크기 제한 슬라이스(≈RTP 패킷 1개) → openh264 가 슬라이스를 여러 스레드로 인코딩 (1080p 약 20% 빠름),
+            // 패킷 손실 시 피해도 슬라이스 하나로 줄어든다.
+            .max_slice_len(1100)
+            .num_threads(0)
             .intra_frame_period(IntraFramePeriod::from_num_frames(0));
         let _ = (w, h);
         Encoder::with_api_config(OpenH264API::from_source(), cfg).map_err(|e| MediaError::H264(e.to_string()))
@@ -82,6 +88,11 @@ impl H264Encoder {
 
     /// I420(촘촘한 Y,U,V) 한 장 인코딩. 건너뛴 프레임이면 None.
     pub fn encode_i420(&mut self, yuv: Vec<u8>, width: usize, height: usize) -> Result<Option<EncodedFrame>, MediaError> {
+        self.encode_i420_ref(&yuv, width, height)
+    }
+
+    /// I420 를 빌려서 인코딩 (복사 없음). 버퍼를 재사용하는 캡처 루프용.
+    pub fn encode_i420_ref(&mut self, yuv: &[u8], width: usize, height: usize) -> Result<Option<EncodedFrame>, MediaError> {
         if width % 2 != 0 || height % 2 != 0 || yuv.len() != width * height * 3 / 2 {
             return Err(MediaError::BadSize(format!("i420 {width}x{height} len {}", yuv.len())));
         }
@@ -94,12 +105,14 @@ impl H264Encoder {
         if self.want_idr {
             enc.force_intra_frame();
         }
-        let buf = YUVBuffer::from_vec(yuv, width, height);
+        let (yp, uv) = yuv.split_at(width * height);
+        let (up, vp) = uv.split_at(width * height / 4);
+        let src = YUVSlices::new((yp, up, vp), (width, height), (width, width / 2, width / 2));
         // 레이트 제어용 시각: 실제 경과 시간, 단 프레임마다 최소 1/fps 씩 증가
         let step = 1000 / self.settings.fps.clamp(1, 120) as u64;
         let ts = (self.clock.elapsed().as_millis() as u64).max(self.last_ts + step);
         self.last_ts = ts;
-        let bs = enc.encode_at(&buf, Timestamp::from_millis(ts)).map_err(|e| MediaError::H264(e.to_string()))?;
+        let bs = enc.encode_at(&src, Timestamp::from_millis(ts)).map_err(|e| MediaError::H264(e.to_string()))?;
         let ft = bs.frame_type();
         if std::env::var_os("TAILDESK_MEDIA_DEBUG").is_some() {
             eprintln!("[media] {width}x{height} ts={ts} type={ft:?}");
@@ -128,7 +141,8 @@ impl H264Encoder {
     /// BGRA 한 장 인코딩. `scale`(0.05~1.0)만큼 줄여서 인코딩한다.
     pub fn encode_bgra(&mut self, bgra: &[u8], width: usize, height: usize, stride: usize, scale: f64) -> Result<Option<EncodedFrame>, MediaError> {
         let (w, h) = scaled_dims(width, height, scale);
-        let mut yuv = vec![0u8; w * h * 3 / 2];
+        let mut yuv = std::mem::take(&mut self.scratch);
+        yuv.resize(w * h * 3 / 2, 0);
         if w == even(width) && h == even(height) {
             // 크기 그대로(홀수면 마지막 1픽셀 잘라냄)
             bgra_to_i420(bgra, w, h, stride, &mut yuv)?;
@@ -136,7 +150,9 @@ impl H264Encoder {
             let small = scale_bgra(bgra, width, height, stride, w, h)?;
             bgra_to_i420(&small, w, h, w * 4, &mut yuv)?;
         }
-        self.encode_i420(yuv, w, h)
+        let r = self.encode_i420_ref(&yuv, w, h);
+        self.scratch = yuv;
+        r
     }
 }
 

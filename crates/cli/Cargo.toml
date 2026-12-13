@@ -12,8 +12,14 @@ path = "src/main.rs"
 
 [dependencies]
 taildesk-proto.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 ureq.workspace = true
 base64.workspace = true
+
+[dev-dependencies]
+# 종단 시험: 같은 프로세스에 testdesk 에이전트를 띄우고 taildesk 바이너리를 실행
+taildesk-agent-core.workspace = true
+tokio.workspace = true

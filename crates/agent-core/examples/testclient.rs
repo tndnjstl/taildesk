@@ -1,0 +1,211 @@
+//! 시험용 WebRTC 클라이언트 — 에이전트(진짜·가짜)가 영상·control 을 제대로 보내는지 확인.
+//!
+//! ```text
+//! cargo run -p taildesk-agent-core --example testclient -- --url ws://127.0.0.1:47810/ws --seconds 5
+//! cargo run -p taildesk-agent-core --example testclient -- --url ws://127.0.0.1:47810/ws --input-test
+//! cargo run -p taildesk-agent-core --example testclient -- --url hp-windows --out hp.h264 -v      # 보기만
+//! cargo run -p taildesk-agent-core --example testclient -- --url hp-windows --send-file big.zip
+//! ```
+//! 주의: `--input-test` 는 화면 아무 데나 클릭·키 입력을 하고, `--kick-others` 는 다른 사람의 연결을 끊는다.
+//! 상대가 testagent(가짜 데스크톱)가 아니면 `--yes-really` 없이는 거부한다. 사람이 쓰는 PC 에는 쓰지 말 것.
+//! 끝나면 받은 프레임·키프레임 수, 해상도, control 메시지 종류를 출력한다.
+//! 종료 코드: 0 = 프레임을 받았고 오류 없음, 1 = 실패 (프레임 0개, 연결 실패 …).
+//! `--out x.h264` 로 저장한 파일은 `ffplay x.h264` 등으로 볼 수 있다.
+
+use clap::Parser;
+use taildesk_agent_core::testclient::{run, Options, SendFile};
+
+#[derive(Parser)]
+#[command(name = "testclient", about = "TailDesk 시험용 WebRTC 클라이언트")]
+struct Args {
+    /// 시그널링 주소 (ws://호스트:포트/ws). 호스트만 주면 47800 으로 간주
+    #[arg(long, default_value = "ws://127.0.0.1:47810/ws")]
+    url: String,
+    /// 받는 시간 (초)
+    #[arg(long, default_value_t = 5.0)]
+    seconds: f64,
+    /// 받은 영상을 Annex-B H.264 로 저장
+    #[arg(long)]
+    out: Option<std::path::PathBuf>,
+    /// 입력 시험: 마우스 이동·왼쪽 클릭·스크롤·키 A·글자("안녕 TailDesk")와 kf/ping 을 보낸다.
+    /// 주의: 화면 아무 데나 클릭한다. testagent(가짜 데스크톱)가 아니면 --yes-really 없이는 거부
+    #[arg(long)]
+    input_test: bool,
+    /// testagent 가 아닌 실제 PC 에도 --input-test / --kick-others 를 허용 (사람이 쓰는 PC 에는 쓰지 말 것)
+    #[arg(long)]
+    yes_really: bool,
+    /// 보기 전용으로 접속
+    #[arg(long)]
+    view_only: bool,
+    /// 접속 이름
+    #[arg(long, default_value = "testclient")]
+    name: String,
+    /// 다른 시청자 세션을 모두 끊는다 (kick 시험). testagent 가 아니면 --yes-really 필요
+    #[arg(long)]
+    kick_others: bool,
+    /// control 메시지 등 자세히 출력
+    #[arg(short, long)]
+    verbose: bool,
+    /// 결과를 JSON 으로
+    #[arg(long)]
+    json: bool,
+    /// 연결되면 이 파일을 file 채널로 보낸다 (원격 PC 다운로드 폴더에 저장됨, 결과는 fileStatus)
+    #[arg(long)]
+    send_file: Option<std::path::PathBuf>,
+    /// 파일 보낼 때 바이너리 메시지 하나의 크기 (바이트)
+    #[arg(long, default_value_t = taildesk_agent_core::proto::FILE_CHUNK)]
+    chunk: usize,
+}
+
+/// 상대가 testagent(testdesk 가짜 데스크톱)인지 `/api/info` 로 확인. 응답이 없으면 None.
+/// (/api/info 는 보기만 하는 요청이라 원격 PC 에 영향 없음)
+fn is_testdesk(ws_url: &str) -> Option<bool> {
+    let http = ws_url.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
+    let base = http.strip_suffix("/ws").unwrap_or(&http);
+    let v: serde_json::Value = ureq::get(&format!("{base}/api/info")).timeout(std::time::Duration::from_secs(5)).call().ok()?.into_json().ok()?;
+    let displays = v["displays"].as_array()?;
+    Some(v["state"]["user"] == "testdesk" && !displays.is_empty() && displays.iter().all(|d| d["name"].as_str().unwrap_or("").starts_with("TEST-")))
+}
+
+fn normalize_url(u: &str) -> String {
+    if u.starts_with("ws://") || u.starts_with("wss://") {
+        u.to_string()
+    } else if u.contains(':') {
+        format!("ws://{u}/ws")
+    } else {
+        format!("ws://{u}:{}/ws", taildesk_agent_core::proto::DEFAULT_PORT)
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "warn,webrtc=error,webrtc_ice=error,webrtc_sctp=error".into());
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::new(filter)).with_writer(std::io::stderr).init();
+    let a = Args::parse();
+    let target = normalize_url(&a.url);
+    if a.input_test || a.kick_others {
+        let what = if a.input_test { "--input-test 는 원격 PC 에 실제 마우스 이동·클릭·스크롤·키 입력·글자 입력을" } else { "--kick-others 는 원격 PC 에 붙은 다른 사람의 연결을 끊는 동작을" };
+        let u = target.clone();
+        match tokio::task::spawn_blocking(move || is_testdesk(&u)).await.ok().flatten() {
+            Some(true) => {}
+            found if !a.yes_really => {
+                let why = if found.is_none() { "인지 확인할 수 없습니다 (/api/info 응답 없음)" } else { "가 아닙니다" };
+                eprintln!("거부: {what} 보냅니다.");
+                eprintln!("  {target} 은(는) testagent(가짜 데스크톱){why}. 사람이 쓰는 PC 라면 하지 마세요.");
+                eprintln!("  정말 하려면 --yes-really 를 함께 주세요.");
+                std::process::exit(1);
+            }
+            _ => {
+                eprintln!("주의: {what} 실제 PC({target})에 보냅니다. 3초 뒤 시작 (Ctrl+C 로 취소)");
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        }
+    }
+    let send_file = match &a.send_file {
+        Some(p) => match std::fs::read(p) {
+            Ok(data) => Some(SendFile { name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file.bin".into()), data, chunk: a.chunk }),
+            Err(e) => {
+                eprintln!("실패: 파일 {} 을(를) 읽을 수 없습니다: {e}", p.display());
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    let opts = Options {
+        url: target,
+        seconds: a.seconds,
+        out: a.out.clone(),
+        input_test: a.input_test,
+        view_only: a.view_only,
+        name: a.name,
+        kick_others: a.kick_others,
+        verbose: a.verbose,
+        stop_after_frames: None,
+        send_file,
+    };
+    let url = opts.url.clone();
+    let r = match run(opts).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("실패: {url} 에 접속할 수 없습니다: {e:#}");
+            std::process::exit(1);
+        }
+    };
+    if a.json {
+        let v = serde_json::json!({
+            "ok": r.ok(),
+            "sessionId": r.session_id,
+            "host": r.host_name,
+            "you": r.you,
+            "connected": r.connected,
+            "connectMs": r.connect_ms,
+            "firstFrameMs": r.first_frame_ms,
+            "frames": r.frames,
+            "keyframes": r.keyframes,
+            "brokenFrames": r.broken_frames,
+            "rtpPackets": r.rtp_packets,
+            "lostPackets": r.lost_packets,
+            "bytes": r.bytes,
+            "resolution": r.resolution.map(|(w, h)| format!("{w}x{h}")),
+            "resolutions": r.resolutions.iter().map(|(w, h)| format!("{w}x{h}")).collect::<Vec<_>>(),
+            "control": r.control_counts,
+            "maxViewersSeen": r.max_viewers_seen,
+            "kicked": r.kicked,
+            "inputsSent": r.inputs_sent,
+            "errors": r.errors,
+            "elapsedMs": r.elapsed_ms,
+        });
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+    } else {
+        let secs = r.elapsed_ms as f64 / 1000.0;
+        println!("── testclient 결과 ({url}) ──");
+        println!("호스트      : {}  세션 {}", r.host_name, r.session_id);
+        if let Some(y) = &r.you {
+            println!("나          : {} ({}) {}", y.device, y.user, y.addr);
+        }
+        println!("연결        : {} (연결 {} ms, 첫 프레임 {} ms)", if r.connected { "됨" } else { "안 됨" }, fmt_opt(r.connect_ms), fmt_opt(r.first_frame_ms));
+        println!(
+            "영상        : 프레임 {} (키프레임 {}, 깨짐 {}), {:.1} fps, RTP {} (손실 {}), {:.1} KB",
+            r.frames,
+            r.keyframes,
+            r.broken_frames,
+            r.frames as f64 / secs.max(0.001),
+            r.rtp_packets,
+            r.lost_packets,
+            r.bytes as f64 / 1024.0
+        );
+        println!(
+            "해상도      : {}",
+            if r.resolutions.is_empty() { "모름".into() } else { r.resolutions.iter().map(|(w, h)| format!("{w}x{h}")).collect::<Vec<_>>().join(" → ") }
+        );
+        println!("control     : {}", r.control_counts.iter().map(|(k, v)| format!("{k}×{v}")).collect::<Vec<_>>().join(", "));
+        println!("최대 시청자 : {}", r.max_viewers_seen);
+        if r.inputs_sent > 0 {
+            println!("입력 보냄   : {}개", r.inputs_sent);
+        }
+        if let Some(k) = &r.kicked {
+            println!("끊김        : {k}");
+        }
+        for e in &r.errors {
+            println!("오류        : {e}");
+        }
+        if let Some(p) = &a.out {
+            println!("저장        : {}", p.display());
+        }
+        for c in &r.control {
+            if let taildesk_agent_core::proto::AgentControl::FileStatus { ok, path, error, received, .. } = c {
+                if *ok {
+                    println!("파일 전송   : 성공 {received} 바이트 → {}", path.as_deref().unwrap_or("?"));
+                } else {
+                    println!("파일 전송   : 실패 ({received} 바이트) {}", error.as_deref().unwrap_or(""));
+                }
+            }
+        }
+        println!("판정        : {}", if r.ok() { "성공" } else { "실패" });
+    }
+    std::process::exit(if r.ok() { 0 } else { 1 });
+}
+
+fn fmt_opt(v: Option<u64>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_else(|| "-".into())
+}

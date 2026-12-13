@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 모니터 + 마우스 커서 (108dp 캔버스, 가운데 66dp 안전 영역) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 화면 -->
+    <path
+        android:fillColor="#29FFFFFF"
+        android:pathData="M35,35 h38 a4,4 0 0 1 4,4 v22 a4,4 0 0 1 -4,4 h-38 a4,4 0 0 1 -4,-4 v-22 a4,4 0 0 1 4,-4 z"
+        android:strokeWidth="4"
+        android:strokeColor="#FFFFFFFF" />
+    <!-- 받침 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M51,66 h6 v6 h-6 z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M44,71 h20 a2,2 0 0 1 0,4 h-20 a2,2 0 0 1 0,-4 z" />
+    <!-- 커서 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M50,40 L50,56 L54.3,52.2 L57.4,57.9 L59.6,56.8 L56.7,51.2 L61.8,51.2 Z"
+        android:strokeWidth="0.8"
+        android:strokeColor="#FF144DB3"
+        android:strokeLineJoin="round" />
+</vector>

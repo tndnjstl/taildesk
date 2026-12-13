@@ -101,7 +101,7 @@ mod tests {
                 req: 2,
                 result: Ok(Screenshot { data: vec![1; 10], format: ImageFormat::Png, display: 0, width: 1, height: 1, native_width: 1, native_height: 1 }),
             },
-            DesktopEvent::State(DesktopState { desktop: "winlogon".into(), session_id: 1, user: "mira".into(), locked: true, capturing: false }),
+            DesktopEvent::State(DesktopState { desktop: "winlogon".into(), session_id: 1, user: "mira".into(), locked: true, capturing: false, problems: vec!["화면 기록 권한 없음".into()] }),
             DesktopEvent::Cursor(CursorShape { id: "ab".into(), png: vec![1, 2], hx: 1, hy: 2, w: 32, h: 32 }),
         ];
         for e in evs {

@@ -1,12 +1,12 @@
 //! `file` 데이터채널 (ordered, reliable).
 //!
-//! 텍스트 메시지(JSON)로 `begin` → 바이너리 메시지(최대 64KiB)들 → `end`.
+//! 텍스트 메시지(JSON)로 `begin` → 바이너리 메시지(최대 60KiB — webrtc-rs 수신 버퍼 65535 바이트 미만)들 → `end`.
 //! 한 번에 파일 하나. 결과는 control 채널의 `fileStatus` 로 온다.
 //! 받은 파일은 원격 PC 콘솔 사용자의 '다운로드' 폴더에 저장(이름 겹치면 " (1)" 붙임).
 
 use serde::{Deserialize, Serialize};
 
-pub const FILE_CHUNK: usize = 64 * 1024;
+pub const FILE_CHUNK: usize = 60 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "camelCase", rename_all_fields = "camelCase")]

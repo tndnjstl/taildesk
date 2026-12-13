@@ -1,9 +1,81 @@
 # TailDesk
 
-내 테일넷(Tailscale) 안에서만 쓰는 원격 데스크톱. 누가 로그인해 있든(로그인 화면 포함) 접속되고,
-여러 기기가 동시에 붙을 수 있고, 누가 붙어 있는지 보이고 끊을 수 있으며, AI 가 CLI 로 화면을 보고 조작할 수 있다.
+내 테일넷(Tailscale) 안에서만 쓰는 원격 데스크톱. 크롬 원격 데스크톱과 달리 **원격 PC 에 누가 로그인해 있든**
+(다른 사용자, 로그인 화면, 잠금 화면) 접속되고, 여러 기기가 동시에 붙을 수 있으며, 누가 붙어 있는지 보이고 끊을 수 있다.
+AI 는 `taildesk` CLI 로 화면을 보고 조작한다. 접속 비밀번호는 없다 — 테일넷 주소(100.64.0.0/10, fd7a:115c:a1e0::/48)와
+루프백만 받는다.
 
-- 설계: [docs/DESIGN.md](docs/DESIGN.md)
-- 통신 규약: [docs/PROTOCOL.md](docs/PROTOCOL.md)
+- 설계: [docs/DESIGN.md](docs/DESIGN.md) · 통신 규약: [docs/PROTOCOL.md](docs/PROTOCOL.md)
 
-(설치·사용법은 구현이 끝나면 채움)
+## 구성
+
+| 구성 요소 | 위치 | 설치 결과 |
+|---|---|---|
+| 윈도우 에이전트 (서비스 + 세션 헬퍼) | `crates/agent-win` | `C:\Program Files\TailDesk\taildesk-agent.exe`, 서비스 `TailDesk` (자동 시작) |
+| 맥 에이전트 | `crates/agent-mac` | `~/Applications/TailDesk Agent.app` + LaunchAgent `com.tndnjstl.taildesk.agent` |
+| 에이전트 공통 (서버·WebRTC·AI API) | `crates/agent-core` | (에이전트에 포함) |
+| CLI | `crates/cli` | 윈도우 `C:\Program Files\TailDesk\taildesk.exe`(PATH), 맥 `~/.local/bin/taildesk` |
+| 웹 클라이언트 | `client/` | 각 에이전트가 `http://<호스트>:47800/` 로 제공 + 앱에 번들 |
+| 맥 클라이언트 | `apps/client-mac` | `/Applications/TailDesk.app` |
+| 윈도우 클라이언트 | `apps/client-win` | `C:\Program Files\TailDesk\Client\TailDesk.exe` + 시작 메뉴 "TailDesk" |
+| 안드로이드 클라이언트 | `apps/client-android` | `dist/TailDesk.apk` |
+| 공용 규약 / 화면 인코딩 | `crates/proto`, `crates/media` | |
+
+포트: 47800 (TCP: HTTP·WebSocket, UDP: WebRTC). 영상 H.264(openh264), 데이터채널로 입력·제어·파일.
+
+## 쓰는 법
+
+- **접속**: 맥은 `TailDesk.app`, 윈도우는 시작 메뉴 "TailDesk", 폰은 TailDesk 앱. 어떤 브라우저에서든 `http://hp-windows:47800/` 도 된다.
+  대시보드에 테일넷 기기와 각 PC 에 붙은 세션(누가·어떤 앱·AI 여부)이 보이고, [연결] / [보기 전용] / 세션별 [끊기].
+- **원격 PC 쪽**: 누군가 붙어 있으면 화면 위에 배너("TailDesk 원격 연결 중 — 기기(사용자) [끊기]")가 뜬다. 배너는 원격 화면 영상에는 찍히지 않는다.
+- **뷰어**: 위쪽 가운데 도구 막대 — 화면 선택, 보기 전용, 클립보드, 파일 보내기(원격 PC 사용자 '다운로드' 폴더로), Ctrl+Alt+Del,
+  특수키, 품질, 세션 목록·끊기, 전체 화면. 맥에서는 기본으로 Cmd→Ctrl, 오른쪽 Cmd→한/영.
+- **폰**: 트랙패드 모드(한 손가락 이동·탭 클릭·두 손가락 탭 우클릭·두 손가락 스크롤·길게 눌러 끌기)와 직접 터치 모드, 핀치 확대, 소프트 키보드·특수키 줄.
+
+## AI / CLI
+
+```bash
+taildesk hosts                                   # 테일넷 기기 + TailDesk 여부
+taildesk --host hp-windows info                  # 상태(로그인 사용자, 화면, 접속자)
+taildesk --host hp-windows shot --scale 0.5 -o /tmp/hp.png
+taildesk --host hp-windows click 640 360 --scale 0.5   # 같은 배율 스크린샷 기준 좌표
+taildesk --host hp-windows type "안녕하세요" ; taildesk --host hp-windows key ctrl+s
+taildesk --host hp-windows sessions ; taildesk --host hp-windows kick <세션ID>
+```
+
+윈도우 PC 에 ssh 로 들어가서도 그대로 동작한다 (`ssh windows taildesk shot -o C:\tmp\s.png`) — CLI 는 에이전트 API 만 쓰므로
+세션 0(ssh)에서도 콘솔 사용자의 화면이 찍힌다. AI 호출은 원격 PC 세션 목록·배너에 'AI' 로 표시되고(마지막 호출 후 60초),
+끊으면 그 주소의 API 가 10분 차단된다.
+
+## 빌드·배포 (맥에서)
+
+```bash
+# 공통: Xcode 라이선스 미동의 환경 → CommandLineTools 사용
+source ~/.cargo/env; export DEVELOPER_DIR=/Library/Developer/CommandLineTools
+
+scripts/deploy-win.sh            # 윈도우 에이전트+CLI 교차 빌드(llvm-mingw) → HP 에 설치/업그레이드
+scripts/deploy-win-client.sh     # 윈도우 클라이언트 → HP 에 설치
+scripts/install-mac-agent.sh     # 맥 에이전트 빌드·서명·설치 (--status, --uninstall)
+scripts/install-mac-cli.sh       # 맥에 taildesk CLI 설치
+apps/client-mac/build.sh && scripts/install-mac-client.sh
+apps/client-android/build.sh     # → dist/TailDesk.apk (서명 키는 ~/.android/taildesk-release.*, 저장소 밖)
+scripts/install-android-client.sh   # adb 로 연결된 폰이 있으면 설치
+
+cargo test --workspace           # 단위·종단 시험 (가짜 데스크톱 testagent ↔ testclient)
+cargo test -p taildesk-agent-core --test chrome -- --ignored   # 실제 헤드리스 크롬 WebRTC 시험
+```
+
+윈도우 교차 빌드 도구: `~/.local/toolchains/llvm-mingw` (`.cargo/config.toml` 참고, C++ 런타임 정적 링크 → DLL 의존 없음).
+`third_party/webrtc-dtls` 는 webrtc-dtls 0.11 에 "모르는 키 교환 그룹(크롬 158 의 X25519MLKEM768 등)은 건너뛰기" 패치를 한 것.
+
+## 맥 에이전트 권한
+
+처음 설치하면 **시스템 설정 > 개인정보 보호 및 보안** 에서 'TailDesk Agent' 를 **화면 및 시스템 오디오 기록**, **손쉬운 사용** 에 켠다.
+같은 인증서로 서명하므로 다시 빌드해도 유지된다. 권한이 없으면 대시보드에 경고로 표시된다.
+
+## 알려진 한계
+
+- 맥 에이전트는 로그인 화면(사용자 세션 밖)을 다루지 않는다.
+- 소리 전송 없음.
+- 송출 화면·품질은 같은 PC 를 보는 모든 시청자에게 공통.
+- 브라우저/OS 가 먼저 가로채는 단축키(맥 Cmd+Tab 등)는 원격으로 갈 수 없다 (전체 화면 Keyboard Lock 시 일부 가능).

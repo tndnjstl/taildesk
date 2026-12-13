@@ -1,0 +1,28 @@
+TailDesk 맥 에이전트
+
+사용법:
+  taildesk-agent [run] [--port N] [--name 이름] [--allow-any-ip] [--no-prompt]
+      에이전트 실행 (기본). LaunchAgent 가 이 명령으로 띄운다.
+  taildesk-agent perms [--request]
+      권한 상태 (화면 기록 · 손쉬운 사용). --request 면 시스템 권한 요청 창을 띄운다.
+  taildesk-agent displays
+      화면 목록 (물리 픽셀, 배율)
+  taildesk-agent shot [-o 파일.png] [--display N] [--scale S] [--jpeg]
+      스크린샷 한 장 (코어 없이)
+  taildesk-agent stream-test [--seconds N] [--fps F] [--scale S] [--bitrate B]
+      캡처 + H.264 인코딩만 돌려 fps · 인코딩 시간 · CPU 측정
+  taildesk-agent banner-test [--seconds N]
+      가짜 세션 2개로 배너 표시 ([끊기] 누르면 출력)
+  taildesk-agent cursor-test [-o 커서.png]
+      현재 커서 모양·위치
+  taildesk-agent clip-test
+      클립보드 감시·쓰기 시험 (원래 내용은 되돌림)
+  taildesk-agent input-test [--text S] [--key Code] [--toggle-lang] [--move X Y] [--click] [--scroll DY]
+      입력 주입 시험 (손쉬운 사용 권한 필요). 좌표는 주 화면 기준 0~1.
+  taildesk-agent input-selftest
+      입력 주입 끝-끝 시험: 자체 시험 창에만 마우스·휠·키·텍스트·한/영을 보내고 받은 것을 확인
+  taildesk-agent version
+
+환경 변수:
+  TAILDESK_PORT, TAILDESK_NAME, TAILDESK_TAILSCALE(tailscale CLI 경로),
+  TAILDESK_MAC_NATIVE=1 (송출을 논리 해상도 대신 물리 픽셀 기준으로), RUST_LOG

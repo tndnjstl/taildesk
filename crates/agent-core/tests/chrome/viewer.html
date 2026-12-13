@@ -1,0 +1,67 @@
+<!doctype html>
+<!--
+  tests/chrome.rs 가 headless 크롬으로 여는 최소 시청 페이지.
+  웹 클라이언트(client/)와 별개로, 브라우저 기본 동작 그대로 answer 한다 (setup 고치기 없음 → a=setup:active).
+  ?ws=ws://127.0.0.1:PORT/ws  [&setup=passive 이면 answer 를 setup:passive 로 고쳐서 비교]
+  결과는 console.log("TAILDESK_RESULT " + JSON) 한 줄 (크롬 --enable-logging=stderr 로 시험이 읽음).
+-->
+<meta charset="utf-8">
+<video id="v" autoplay muted playsinline></video>
+<script>
+const q = new URLSearchParams(location.search);
+const out = { setup: null, dtlsState: null, dtlsRole: null, cipher: null, pcState: null, framesDecoded: 0, width: 0, height: 0, control: 0, channels: [], errors: [] };
+let done = false;
+function finish() {
+  if (done) return;
+  done = true;
+  console.log('TAILDESK_RESULT ' + JSON.stringify(out));
+  try { ws.send(JSON.stringify({ t: 'bye' })); } catch (e) {}
+}
+setTimeout(finish, 20000);
+const ws = new WebSocket(q.get('ws'));
+const pc = new RTCPeerConnection();
+pc.onconnectionstatechange = () => { out.pcState = pc.connectionState; if (pc.connectionState === 'failed') { out.errors.push('pc failed'); finish(); } };
+pc.onicecandidate = (e) => {
+  if (e.candidate && e.candidate.candidate) {
+    const c = e.candidate;
+    ws.send(JSON.stringify({ t: 'ice', candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex, usernameFragment: c.usernameFragment } }));
+  }
+};
+pc.ontrack = (e) => { document.getElementById('v').srcObject = e.streams[0] || new MediaStream([e.track]); };
+pc.ondatachannel = (e) => {
+  out.channels.push(e.channel.label);
+  if (e.channel.label === 'control') e.channel.onmessage = () => out.control++;
+};
+ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', client: { name: 'chrome-e2e', platform: 'test', app: 'web' }, viewOnly: true, version: 1 }));
+ws.onerror = () => { out.errors.push('websocket error'); finish(); };
+ws.onmessage = async (m) => {
+  const s = JSON.parse(m.data);
+  try {
+    if (s.t === 'offer') {
+      await pc.setRemoteDescription({ type: 'offer', sdp: s.sdp });
+      const ans = await pc.createAnswer();
+      let sdp = ans.sdp;
+      if (q.get('setup') === 'passive') sdp = sdp.replace(/a=setup:active/g, 'a=setup:passive');
+      await pc.setLocalDescription({ type: 'answer', sdp });
+      out.setup = (pc.localDescription.sdp.match(/a=setup:(\w+)/) || [])[1] || null;
+      ws.send(JSON.stringify({ t: 'answer', sdp: pc.localDescription.sdp }));
+    } else if (s.t === 'ice') {
+      await pc.addIceCandidate(s.candidate);
+    } else if (s.t === 'kicked' || s.t === 'error') {
+      out.errors.push(s.t + ': ' + (s.reason || s.message));
+      finish();
+    }
+  } catch (e) {
+    out.errors.push(String(e));
+  }
+};
+setInterval(async () => {
+  if (done) return;
+  const st = await pc.getStats();
+  st.forEach((r) => {
+    if (r.type === 'transport') { out.dtlsState = r.dtlsState; out.dtlsRole = r.dtlsRole || null; out.cipher = r.dtlsCipher || null; }
+    if (r.type === 'inbound-rtp' && r.kind === 'video') { out.framesDecoded = r.framesDecoded || 0; out.width = r.frameWidth || 0; out.height = r.frameHeight || 0; }
+  });
+  if (out.framesDecoded >= 10 && out.control > 0) finish();
+}, 250);
+</script>
