@@ -6,6 +6,8 @@
 //! cargo run -p taildesk-agent-core --example testclient -- --url hp-windows --out hp.h264 -v      # 보기만
 //! cargo run -p taildesk-agent-core --example testclient -- --url hp-windows --send-file big.zip
 //! cargo run -p taildesk-agent-core --example testclient -- --url 127.0.0.1:47841 --audio --seconds 10      # 소리 수신·레벨
+//! cargo run -p taildesk-agent-core --example testclient -- --url hp-windows --chat "안녕하세요" --hold 30   # 채팅 + 답장 기다림
+//! cargo run -p taildesk-agent-core --example testclient -- --url 127.0.0.1:47810 --block-input 5          # 입력 차단 5초
 //! cargo run -p taildesk-agent-core --example testclient -- --url 127.0.0.1:47841 --seconds 30 --loss 0.1 --loss-start 3 --loss-secs 10
 //! # TailDesk 서버 경유 (시그널링 중계) + TURN 릴레이만 (iceTransportPolicy=relay)
 //! cargo run -p taildesk-agent-core --example testclient -- --url ws://100.115.34.104:47900/ws/100.127.226.94:47831 \
@@ -13,15 +15,18 @@
 //! ```
 //! `--audio` 는 소리를 켜고 Opus 패킷 수·손실·레벨(dBFS)만 잰다 (소리를 파일로 남기지 않음).
 //! `--loss` 는 받은 영상 RTP 를 그 비율만큼 버려(이 클라이언트 안에서만) 자동 화질 반응을 본다.
+//! `--chat` 은 원격 PC 화면에 채팅 창을 띄운다. `--block-input` 은 원격 PC 앞의 키보드·마우스를 그 초만큼 막았다 푼다
+//! (이 클라이언트가 끊겨도 에이전트가 푼다). 받은 채팅·알림·입력 차단 상태는 결과에 나온다.
 //! 주의: `--input-test` 는 화면 아무 데나 클릭·키 입력을 하고, `--kick-others` 는 다른 사람의 연결을 끊는다.
-//! 상대가 testagent(가짜 데스크톱)가 아니면 `--yes-really` 없이는 거부한다. 사람이 쓰는 PC 에는 쓰지 말 것.
+//! 이 둘과 `--block-input` 은 상대가 testagent(가짜 데스크톱)가 아니면 `--yes-really` 없이는 거부한다. 사람이 쓰는 PC 에는 쓰지 말 것.
 //! 끝나면 받은 프레임·키프레임 수, 해상도, control 메시지 종류를 출력한다.
 //! 종료 코드: 0 = 프레임을 받았고 오류 없음, 1 = 실패 (프레임 0개, 연결 실패 …).
 //! `--out x.h264` 로 저장한 파일은 `ffplay x.h264` 등으로 볼 수 있다.
 
 use clap::Parser;
 use taildesk_media::audio::dbfs;
-use taildesk_agent_core::testclient::{run, LossPlan, Options, SendFile};
+use taildesk_agent_core::proto::{ActionKind, AgentControl, ClientControl};
+use taildesk_agent_core::testclient::{run, LossPlan, Options, SendFile, Step};
 
 #[derive(Parser)]
 #[command(name = "testclient", about = "TailDesk 시험용 WebRTC 클라이언트")]
@@ -84,6 +89,15 @@ struct Args {
     /// TURN 릴레이 후보만 쓴다 (iceTransportPolicy=relay). --ice 와 함께
     #[arg(long, requires = "ice")]
     relay: bool,
+    /// 연결되면 채팅을 보낸다 (여러 번 줄 수 있음). 원격 PC 화면에 채팅 창이 뜬다
+    #[arg(long, value_name = "글")]
+    chat: Vec<String>,
+    /// 원격 PC 앞의 키보드·마우스를 이 초만큼 막았다가 푼다. testagent 가 아니면 --yes-really 필요
+    #[arg(long, value_name = "초")]
+    block_input: Option<f64>,
+    /// --chat·--block-input 이 끝난 뒤 이만큼 더 붙어 있는다 (원격 PC 쪽 답장 받기 등)
+    #[arg(long, value_name = "초", default_value_t = 2.0)]
+    hold: f64,
 }
 
 /// TailDesk 서버의 `/api/ice`
@@ -121,8 +135,14 @@ async fn main() {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::new(filter)).with_writer(std::io::stderr).init();
     let a = Args::parse();
     let target = normalize_url(&a.url);
-    if a.input_test || a.kick_others {
-        let what = if a.input_test { "--input-test 는 원격 PC 에 실제 마우스 이동·클릭·스크롤·키 입력·글자 입력을" } else { "--kick-others 는 원격 PC 에 붙은 다른 사람의 연결을 끊는 동작을" };
+    if a.input_test || a.kick_others || a.block_input.is_some() {
+        let what = if a.input_test {
+            "--input-test 는 원격 PC 에 실제 마우스 이동·클릭·스크롤·키 입력·글자 입력을"
+        } else if a.kick_others {
+            "--kick-others 는 원격 PC 에 붙은 다른 사람의 연결을 끊는 동작을"
+        } else {
+            "--block-input 은 원격 PC 앞의 키보드·마우스를 막는 동작을"
+        };
         let u = target.clone();
         match tokio::task::spawn_blocking(move || is_testdesk(&u)).await.ok().flatten() {
             Some(true) => {}
@@ -159,9 +179,22 @@ async fn main() {
         },
         None => vec![],
     };
+    let mut script: Vec<Step> = a.chat.iter().map(|text| Step::Control(ClientControl::Chat { text: text.clone() })).collect();
+    let block_secs = a.block_input.map(|s| s.clamp(0.0, 600.0));
+    if let Some(secs) = block_secs {
+        script.push(Step::Control(ClientControl::Action { action: ActionKind::BlockInput }));
+        script.push(Step::Sleep((secs * 1000.0) as u64));
+        script.push(Step::Control(ClientControl::Action { action: ActionKind::UnblockInput }));
+    }
+    let hold = a.hold.clamp(0.0, 3600.0);
+    if !script.is_empty() && hold > 0.0 {
+        script.push(Step::Sleep((hold * 1000.0) as u64));
+    }
+    // 스크립트가 다 돌 만큼은 붙어 있기 (연결에 쓰는 시간 여유 15초)
+    let seconds = if script.is_empty() { a.seconds } else { a.seconds.max(block_secs.unwrap_or(0.0) + hold + 15.0) };
     let opts = Options {
         url: target,
-        seconds: a.seconds,
+        seconds,
         out: a.out.clone(),
         input_test: a.input_test,
         view_only: a.view_only,
@@ -175,7 +208,7 @@ async fn main() {
         rtcp_delay_ms: a.rtcp_delay_ms,
         ice_servers,
         relay_only: a.relay,
-        script: Vec::new(),
+        script,
     };
     let url = opts.url.clone();
     let r = match run(opts).await {
@@ -226,6 +259,9 @@ async fn main() {
             "targetHistory": r.target_history(),
             "localCandidates": r.local_candidates,
             "relayOnly": a.relay,
+            "chats": r.control.iter().filter(|c| matches!(c, AgentControl::Chat { .. })).collect::<Vec<_>>(),
+            "notices": r.control.iter().filter(|c| matches!(c, AgentControl::Notice { .. })).collect::<Vec<_>>(),
+            "inputBlocked": r.control.iter().filter(|c| matches!(c, AgentControl::InputBlocked { .. })).collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
     } else {
@@ -304,12 +340,23 @@ async fn main() {
             println!("저장        : {}", p.display());
         }
         for c in &r.control {
-            if let taildesk_agent_core::proto::AgentControl::FileStatus { ok, path, error, received, .. } = c {
-                if *ok {
-                    println!("파일 전송   : 성공 {received} 바이트 → {}", path.as_deref().unwrap_or("?"));
-                } else {
-                    println!("파일 전송   : 실패 ({received} 바이트) {}", error.as_deref().unwrap_or(""));
+            match c {
+                AgentControl::FileStatus { ok, path, error, received, .. } => {
+                    if *ok {
+                        println!("파일 전송   : 성공 {received} 바이트 → {}", path.as_deref().unwrap_or("?"));
+                    } else {
+                        println!("파일 전송   : 실패 ({received} 바이트) {}", error.as_deref().unwrap_or(""));
+                    }
                 }
+                AgentControl::Chat { from, from_id, text, .. } => {
+                    let side = if from_id == "local" { "원격 PC" } else if *from_id == r.session_id { "나" } else { "다른 시청자" };
+                    println!("채팅        : [{side}] {from}: {text}");
+                }
+                AgentControl::Notice { level, text } => println!("알림        : [{level}] {text}"),
+                AgentControl::InputBlocked { on, by } => {
+                    println!("입력 차단   : {}{}", if *on { "켜짐" } else { "풀림" }, if by.is_empty() { String::new() } else { format!(" ({by})") });
+                }
+                _ => {}
             }
         }
         println!("판정        : {}", if r.ok() { "성공" } else { "실패" });

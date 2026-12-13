@@ -106,7 +106,10 @@ cargo run --release -p taildesk-agent-core --example testclient -- --url ws://10
 `third_party/opus` 는 libopus 1.5.2 공식 소스(`cc` 로 정적 빌드, 윈도우 교차 빌드도 같은 방식).
 
 시험 클라이언트: `cargo run --release -p taildesk-agent-core --example testclient -- --url <호스트>:47800 --audio --seconds 10`
-(소리 패킷·레벨), `--loss 0.15 --loss-start 3 --loss-secs 8` (인위적 손실 → 자동 화질 반응).
+(소리 패킷·레벨), `--loss 0.15 --loss-start 3 --loss-secs 8` (인위적 손실 → 자동 화질 반응),
+`--chat "글" --hold 60` (원격 PC 에 채팅 창을 띄우고 그동안 온 답장 출력),
+`--block-input 30 --yes-really` (원격 PC 앞 키보드·마우스를 30초 막았다 풂. 클라이언트가 끊기면 에이전트가 바로 풂).
+윈도우의 배너·채팅 창은 캡처 제외(`WDA_EXCLUDEFROMCAPTURE`)라 `taildesk shot` 에 안 찍힌다 — 상태는 그 PC 세션에서 창을 직접 읽어 확인.
 
 ## 안드로이드 폰을 원격으로 (이 폰 원격 허용)
 
