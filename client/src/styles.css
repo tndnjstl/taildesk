@@ -1759,3 +1759,9 @@ body.softbar-on .toasts {
   width: 28px;
   height: 28px;
 }
+
+.hist-bar .select {
+  width: auto;
+  max-width: 55%;
+  flex: 0 1 auto;
+}
