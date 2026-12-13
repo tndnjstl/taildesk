@@ -1054,6 +1054,45 @@ mod tests {
         assert!(valid_name("  ").is_err());
     }
 
+    /// 실제 윈도우 PC 에서 읽기만 확인 (`--ignored windows_real_read --nocapture`): 드라이브 목록, C:\ 와 홈 목록,
+    /// 정션('Application Data' 같은 고리)이 있는 폴더를 zip 용으로 걸어 보기.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_real_read() {
+        let r = roots();
+        println!("드라이브: {:?}", r.iter().map(|p| p.path.as_str()).collect::<Vec<_>>());
+        assert!(r.iter().any(|p| p.path == "C:\\"));
+        let names = |path: &str| -> Vec<FsEntry> {
+            list(1, path)
+                .into_iter()
+                .flat_map(|x| match x {
+                    FsResponse::List { entries, .. } => entries,
+                    other => panic!("{path}: {other:?}"),
+                })
+                .collect()
+        };
+        let c = names("C:");
+        assert!(c.iter().any(|e| e.dir && e.name.eq_ignore_ascii_case("Windows")));
+        assert!(c.iter().any(|e| e.dir && e.name.eq_ignore_ascii_case("Users")));
+        let home = fallback_home();
+        let h = names(&home);
+        println!("홈 {home}: {}개, 링크 {:?}", h.len(), h.iter().filter(|e| e.link).map(|e| e.name.as_str()).collect::<Vec<_>>());
+        assert!(!h.is_empty());
+        let FsResponse::Places { places, home: ph, .. } = places(2, &UserDirs::default()) else { panic!() };
+        println!("빠른 위치: {ph} {places:?}");
+        // 기본 사용자 폴더엔 자기 자신을 가리키는 정션이 있다 → 따라가지 않고 끝나야 함
+        let (items, skipped, name) = walk(&[PathBuf::from(r"C:\Users\Default")]);
+        println!("C:\\Users\\Default 걷기: {}개 항목, 건너뜀 {}, 이름 {name}", items.len(), skipped.len());
+        assert!(items.len() < 200_000);
+        let (items, _, name) = walk(&[PathBuf::from(r"C:\Windows\Web")]);
+        println!("C:\\Windows\\Web 걷기: {}개 항목, 이름 {name}", items.len());
+        assert!(!items.is_empty());
+        // 없는 경로·보호 폴더
+        assert!(matches!(list(3, r"C:\없는\폴더").last(), Some(FsResponse::Error { code, .. }) if code == "notFound"));
+        assert!(protected(Path::new(&home), &home) && protected(Path::new(r"C:\Windows"), &home));
+    }
+
     #[test]
     fn list_mkdir_rename_delete() {
         let d = tmp("ops");

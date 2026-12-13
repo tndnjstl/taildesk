@@ -282,6 +282,10 @@ mod tests {
         std::fs::write(&zp, &out).unwrap();
         let unzip = if cfg!(target_os = "macos") {
             std::process::Command::new("ditto").arg("-x").arg("-k").arg(&zp).arg(dir.join("x")).output()
+        } else if cfg!(windows) {
+            // 윈도우 10+ 의 tar(bsdtar)는 zip 도 푼다
+            std::fs::create_dir_all(dir.join("x")).unwrap();
+            std::process::Command::new("tar").arg("-xf").arg(&zp).arg("-C").arg(dir.join("x")).output()
         } else {
             std::process::Command::new("unzip").arg("-q").arg(&zp).arg("-d").arg(dir.join("x")).output()
         };

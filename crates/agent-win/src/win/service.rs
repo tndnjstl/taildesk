@@ -4,7 +4,7 @@
 //! STOP/SHUTDOWN → 코어 shutdown → 헬퍼 정리 → STOPPED.
 //! 코어가 오류로 끝나면 0 이 아닌 종료 코드로 STOPPED → SCM 실패 동작(재시작)이 걸린다.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -31,6 +31,25 @@ static STATUS: AtomicUsize = AtomicUsize::new(0);
 static CHECKPOINT: AtomicU32 = AtomicU32::new(0);
 static STOP: OnceLock<watch::Sender<bool>> = OnceLock::new();
 static CTL: OnceLock<Mutex<Option<UnboundedSender<Ctl>>>> = OnceLock::new();
+static RESTART: AtomicBool = AtomicBool::new(false);
+
+/// 서비스로 실행 중이라 [`request_restart`] 가 가능한지
+pub fn can_restart() -> bool {
+    STOP.get().is_some() && STATUS.load(Ordering::SeqCst) != 0
+}
+
+/// 원격 동작 '에이전트 재시작': 정상 종료 절차를 밟되 오류 코드로 끝내 SCM 실패 동작(재시작)이 걸리게 한다.
+/// 서비스로 실행 중이 아니면 false.
+pub fn request_restart() -> bool {
+    let Some(s) = STOP.get() else { return false };
+    if !can_restart() {
+        return false;
+    }
+    tracing::info!("원격 동작으로 에이전트 재시작");
+    RESTART.store(true, Ordering::SeqCst);
+    let _ = s.send(true);
+    true
+}
 
 pub fn run() -> anyhow::Result<()> {
     super::logging::init_file("agent.log");
@@ -158,6 +177,7 @@ fn service_body() -> anyhow::Result<()> {
         }
         let _ = tokio::time::timeout(Duration::from_secs(8), sup).await;
         match res {
+            Ok(Ok(())) if RESTART.load(Ordering::SeqCst) => Err(anyhow!("원격 동작으로 재시작 (SCM 이 다시 띄움)")),
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(e),
             Err(j) => Err(anyhow!("코어 중단: {j}")),

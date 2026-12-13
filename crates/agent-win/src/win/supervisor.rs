@@ -5,6 +5,8 @@
 //! - 파이프: `\\.\pipe\taildesk-<무작위>`, DACL = SYSTEM 만, 첫 인스턴스·원격 거부, 붙은 프로세스 pid 확인.
 //! - 헬퍼가 `HelperHello` 를 보내면 코어에 `DesktopEvent::Ready`.
 //! - 헬퍼가 없을 때 온 Screenshot/GetClipboard 는 즉시 오류/None. SAS·다운로드 폴더는 서비스가 직접.
+//! - 사용자 폴더·휴지통·화면 잠그기·재시작도 서비스가 직접 (휴지통·잠그기는 콘솔 사용자로 창 없이 실행, [`super::user_ops`]).
+//!   입력 차단은 SendInput 과 같은 스레드여야 하므로 헬퍼로.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail};
 use taildesk_proto::ipc::{self, HelperHello};
-use taildesk_proto::{DesktopCommand, DesktopEvent, DesktopState, InputEvent};
+use taildesk_proto::{DesktopCommand, DesktopEvent, DesktopState, InputEvent, RemoteAction, UserDirs};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -41,6 +43,7 @@ enum HelperMsg {
 enum Pending {
     Screenshot,
     Clipboard,
+    Action,
 }
 
 struct Running {
@@ -144,6 +147,52 @@ impl Sup {
                     let _ = ev.send(DesktopEvent::DownloadDir { req, path: Some(path) });
                 });
             }
+            DesktopCommand::GetUserDirs { req } => {
+                let ev = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    // 로그인한 사용자가 없으면 사용자 폴더 목록
+                    let dirs = super::session::console_user_dirs().unwrap_or_else(|| UserDirs { home: r"C:\Users".into(), ..Default::default() });
+                    let _ = ev.send(DesktopEvent::UserDirs { req, dirs: Some(dirs) });
+                });
+            }
+            DesktopCommand::Trash { req, paths } => {
+                let ev = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    let r = super::user_ops::trash_as_console_user(paths);
+                    if let Err(e) = &r {
+                        tracing::warn!("휴지통 실패: {e}");
+                    }
+                    let _ = ev.send(DesktopEvent::TrashDone { req, error: r.err() });
+                });
+            }
+            DesktopCommand::Action { req, action: RemoteAction::LockScreen } => {
+                let ev = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = super::user_ops::lock_as_console_user();
+                    tracing::info!("화면 잠그기: {result:?}");
+                    let _ = ev.send(DesktopEvent::ActionResult { req, result });
+                });
+            }
+            DesktopCommand::Action { req, action: RemoteAction::RestartAgent } => {
+                if !super::service::can_restart() {
+                    let _ = self.events.send(DesktopEvent::ActionResult { req, result: Err("서비스로 실행 중이 아니라 다시 시작할 수 없습니다".into()) });
+                    return;
+                }
+                let _ = self.events.send(DesktopEvent::ActionResult { req, result: Ok("에이전트를 다시 시작합니다".into()) });
+                // 시청자에게 알림이 전해질 시간
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    super::service::request_restart();
+                });
+            }
+            DesktopCommand::Action { req, .. } => {
+                if let Some(r) = self.running.as_mut() {
+                    r.pending.insert(req, Pending::Action);
+                    self.forward(c);
+                } else {
+                    let _ = self.events.send(DesktopEvent::ActionResult { req, result: Err("화면 헬퍼가 준비되지 않았습니다".into()) });
+                }
+            }
             DesktopCommand::Screenshot { req, .. } => {
                 if let Some(r) = self.running.as_mut() {
                     r.pending.insert(req, Pending::Screenshot);
@@ -186,7 +235,7 @@ impl Sup {
             HelperMsg::Event(ev) => {
                 #[allow(unreachable_patterns)]
                 match &ev {
-                    DesktopEvent::Screenshot { req, .. } | DesktopEvent::ClipboardReply { req, .. } => {
+                    DesktopEvent::Screenshot { req, .. } | DesktopEvent::ClipboardReply { req, .. } | DesktopEvent::ActionResult { req, .. } => {
                         r.pending.remove(req);
                     }
                     DesktopEvent::Log { level, msg } => {
@@ -231,6 +280,9 @@ impl Sup {
                 }
                 Pending::Clipboard => {
                     let _ = self.events.send(DesktopEvent::ClipboardReply { req, text: None });
+                }
+                Pending::Action => {
+                    let _ = self.events.send(DesktopEvent::ActionResult { req, result: Err("화면 헬퍼가 끊겼습니다".into()) });
                 }
             }
         }

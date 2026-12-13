@@ -2583,6 +2583,7 @@ name = "taildesk-agent-win"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "image",
  "serde",
  "taildesk-agent-core",
  "taildesk-media",
