@@ -1,5 +1,6 @@
 // 받은 파일 저장: File System Access API(showSaveFilePicker)로 디스크에 바로 흘려 쓰고,
-// 없으면(사파리·파이어폭스·모바일·앱 웹뷰) 메모리에 모아 Blob 다운로드(<a download>).
+// 앱 다리가 저장을 해 주면(안드로이드 앱: 휴대폰 '다운로드' 폴더) 그쪽으로 흘려 쓰고,
+// 둘 다 없으면(사파리·파이어폭스·모바일) 메모리에 모아 Blob 다운로드(<a download>).
 import { native } from '../env';
 import type { DlInfo, DlSink } from './fsclient';
 
@@ -13,6 +14,13 @@ interface FileHandleLike {
   createWritable(): Promise<WritableLike>;
 }
 
+/** 앱 다리의 저장 기능 (안드로이드 앱: docs/PROTOCOL.md 5장 saveStream/saveBlob). WebView 는 blob: 다운로드를 스스로 저장하지 못한다 */
+interface NativeSaver {
+  saveStream?(name: string, mime: string): { write(d: Uint8Array | Blob): Promise<void>; close(name?: string): Promise<string>; abort(): Promise<void> };
+  saveBlob?(blob: Blob, name: string): Promise<string>;
+}
+const nativeSaver = (): NativeSaver | undefined => native() as NativeSaver | undefined;
+
 type SavePicker = (opts: { suggestedName?: string; types?: { description?: string; accept: Record<string, string[]> }[] }) => Promise<FileHandleLike>;
 
 /** 브라우저가 저장 위치를 물어 디스크에 바로 쓸 수 있는가 */
@@ -20,9 +28,9 @@ export function canPickSave(): boolean {
   return typeof (window as unknown as { showSaveFilePicker?: SavePicker }).showSaveFilePicker === 'function' && window.isSecureContext;
 }
 
-/** Blob 다운로드가 동작하지 않는 환경 (안드로이드 앱 웹뷰는 DownloadListener 가 없다) */
+/** Blob 다운로드가 동작하지 않는 환경 (저장 다리가 없는 옛 안드로이드 앱 웹뷰) */
 export function blobDownloadBroken(): boolean {
-  return native()?.app === 'android-app';
+  return native()?.app === 'android-app' && typeof nativeSaver()?.saveStream !== 'function';
 }
 
 /** 메모리에 모을 때 경고할 크기 */
@@ -51,7 +59,26 @@ export async function pickSaveTarget(name: string, mime?: string): Promise<SaveT
       // 사용자 동작이 지나서 막힘 등 → 메모리로
     }
   }
-  return memoryTarget(name, mime);
+  return nativeTarget(name, mime) ?? memoryTarget(name, mime);
+}
+
+/** 앱 다리로 흘려 쓰기 (안드로이드 앱 → 휴대폰 '다운로드' 폴더). 다리가 없거나 파일을 못 만들면 null */
+function nativeTarget(name: string, mime?: string): SaveTarget | null {
+  const n = nativeSaver();
+  if (typeof n?.saveStream !== 'function') return null;
+  try {
+    const s = n.saveStream(name, mime || '');
+    return {
+      kind: 'disk',
+      write: (c) => s.write(c),
+      close: async (info: DlInfo) => {
+        await s.close(info.name || name);
+      },
+      abort: () => s.abort(),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function diskTarget(w: WritableLike): SaveTarget {
@@ -82,8 +109,13 @@ export function memoryTarget(fallbackName: string, mime?: string): SaveTarget {
   };
 }
 
-/** Blob 을 파일로 내려받기 (<a download>) */
+/** Blob 을 파일로 내려받기 (<a download>, 앱 다리가 있으면 그쪽으로) */
 export function saveBlob(blob: Blob, name: string): void {
+  const n = nativeSaver();
+  if (typeof n?.saveBlob === 'function') {
+    void n.saveBlob(blob, name).catch(() => {}); // 실패는 앱이 토스트로 알린다
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

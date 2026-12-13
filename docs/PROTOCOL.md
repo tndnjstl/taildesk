@@ -202,10 +202,23 @@ interface TaildeskNative {
     /** 네이티브 설정 화면 열기 */
     open(): Promise<void>;
   };
+  /** (안드로이드 앱만) 휴대폰 '다운로드' 폴더에 흘려 쓰기. 파일을 만들지 못하면 예외 */
+  saveStream?(name: string, mime: string): {
+    write(data: Uint8Array | Blob): Promise<void>;
+    close(name?: string): Promise<string>;   // 결과 = 실제 저장된 이름 (같은 이름이 있으면 "이름 (1).확장자")
+    abort(): Promise<void>;                  // 쓰던 파일 지우기
+  };
+  /** (안드로이드 앱만) Blob 하나 저장 */
+  saveBlob?(blob: Blob, name: string): Promise<string>;
+  /** (안드로이드 앱만) 소프트 키보드. 웹이 숨은 입력칸에 focus() 한 직후 show() 를 부르면 확실히 뜬다 */
+  keyboard?: { show(): Promise<void>; hide(): Promise<void> };
 }
 ```
 
 - 안드로이드(WebView)는 `addJavascriptInterface` 로 동기 메서드를 노출하므로, 앱이 위 Promise 모양으로 감싸는 JS 를 주입한다.
+- 안드로이드 WebView 는 `blob:` 다운로드(`<a download>`)를 스스로 저장하지 못한다. 그래서 앱이 `saveStream`/`saveBlob` 을 주고
+  (Blob 을 1MB 조각 base64 로 넘겨 MediaStore.Downloads 에 바로 씀 → 큰 파일도 메모리에 모으지 않음, 끝나면 "다운로드 폴더에 저장됨" 토스트),
+  `<a download href="blob:|data:">` 클릭과 DownloadListener 도 가로채 같은 길로 저장한다. 웹 클라이언트는 `viewer/save.ts` 에서 다리가 있으면 쓴다.
 - 윈도우 앱(`C:\Program Files\TailDesk\Client\TailDesk.exe`)은 웹 클라이언트를 `http://127.0.0.1:47880`(쓰는 중이면 47881~47889, 그다음 빈 포트)
   에서 서빙하고 같은 출처의 `GET /api/peers`(로컬 tailscale + 각 기기 /api/info)를 제공한다.
   다리도 주입한다: `app: "win-app"`, `peers()` = `null`(→ 같은 출처 `/api/peers` 사용), 클립보드 = 로컬 서버 `/__taildesk/clipboard`

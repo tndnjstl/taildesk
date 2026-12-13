@@ -21,10 +21,12 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -60,6 +62,7 @@ import java.util.concurrent.TimeUnit
  * - 뷰어(#/view/…)일 때 몰입형 전체 화면 + 화면 켜짐 유지
  * - 뒤로 가기: 뷰어면 웹 history back, 대시보드면 종료
  * - 대시보드 오른쪽 아래 '이 폰 원격' 칩 → AgentActivity (이 폰을 원격으로 열어 주는 에이전트 설정)
+ * - 내려받기(blob:/data:): WebView 가 스스로 저장하지 못하므로 JS 다리로 조각을 받아 '다운로드' 폴더에 저장 (DownloadSaver)
  *
  * adb 로 시험할 때 쓸 수 있는 인텐트 값:
  *   --es seedHosts "hp-windows,100.126.63.121"   기본 호스트 목록 바꾸기 (저장됨, "default" 면 기본값으로)
@@ -93,6 +96,76 @@ class MainActivity : Activity() {
               function call(f) {
                 return new Promise(function (resolve, reject) { try { resolve(f()); } catch (e) { reject(e); } });
               }
+              // ── 파일 저장: Blob 을 1MB 조각(base64)으로 네이티브에 넘겨 '다운로드' 폴더에 바로 흘려 쓴다 ──
+              var PIECE = 1024 * 1024;
+              function b64(blob) {
+                return new Promise(function (resolve, reject) {
+                  var r = new FileReader();
+                  r.onload = function () { var s = String(r.result); resolve(s.substring(s.indexOf(",") + 1)); };
+                  r.onerror = function () { reject(r.error || new Error("읽기 실패")); };
+                  r.readAsDataURL(blob);
+                });
+              }
+              function saveStream(name, mime) {
+                var id = A.saveBegin(String(name || ""), String(mime || ""));
+                if (!id) throw new Error("다운로드 폴더에 파일을 만들지 못했습니다");
+                var chain = Promise.resolve();
+                var failed = null;
+                var closed = false;
+                function writeBlob(blob) {
+                  var off = 0;
+                  function next() {
+                    if (off >= blob.size) return Promise.resolve();
+                    var part = blob.slice(off, off + PIECE);
+                    off += PIECE;
+                    return b64(part).then(function (s) {
+                      if (!A.saveWrite(id, s)) throw new Error("다운로드 폴더에 쓰지 못했습니다");
+                      return next();
+                    });
+                  }
+                  return next();
+                }
+                return {
+                  write: function (data) {
+                    var blob = data instanceof Blob ? data : new Blob([data]);
+                    chain = chain.then(function () {
+                      if (failed) throw failed;
+                      return writeBlob(blob);
+                    }).catch(function (e) { failed = failed || e; throw e; });
+                    return chain;
+                  },
+                  close: function (finalName) {
+                    return chain.then(function () {
+                      closed = true;
+                      var r = JSON.parse(A.saveEnd(id, String(finalName || "")));
+                      if (!r.ok) throw new Error(r.error || "저장 실패");
+                      return String(r.name);
+                    });
+                  },
+                  abort: function () {
+                    return chain.catch(function () {}).then(function () { if (!closed) { closed = true; A.saveAbort(id); } });
+                  }
+                };
+              }
+              function failed(e) { A.saveFailed(String((e && e.message) || e)); }
+              // 파일 만들기·마무리 실패는 네이티브가 토스트로 알리고, 쓰기·읽기 실패는 여기서 알린다
+              function saveBlob(blob, name) {
+                var s;
+                try { s = saveStream(name, blob.type); } catch (e) { return Promise.reject(e); }
+                return s.write(blob).then(function () { return s.close(name); }, function (e) { s.abort(); failed(e); throw e; });
+              }
+              function saveUrl(url, name) {
+                return fetch(url).then(function (r) { return r.blob(); }, function (e) { failed(e); throw e; })
+                  .then(function (b) { return saveBlob(b, name); });
+              }
+              // 페이지가 직접 <a download href="blob:…"> 를 누르는 경우도 가로채 저장
+              document.addEventListener("click", function (e) {
+                var t = e.target;
+                var a = t && t.closest ? t.closest("a[download]") : null;
+                if (!a || !/^(blob|data):/.test(a.href)) return;
+                e.preventDefault();
+                saveUrl(a.href, a.getAttribute("download") || "").catch(function () {});
+              }, true);
               window.taildeskNative = {
                 platform: "android",
                 app: "android-app",
@@ -101,6 +174,15 @@ class MainActivity : Activity() {
                 clipboardRead: function () { return call(function () { return String(A.clipboardRead()); }); },
                 clipboardWrite: function (text) {
                   return call(function () { A.clipboardWrite(text == null ? "" : String(text)); });
+                },
+                // 파일 저장 ('다운로드' 폴더): saveStream 은 조각을 흘려 쓰고, saveBlob/saveUrl 은 한 번에
+                saveStream: saveStream,
+                saveBlob: saveBlob,
+                saveUrl: saveUrl,
+                // 소프트 키보드: 웹이 숨은 입력칸에 focus() 한 뒤 부르면 확실히 뜬다 (WebView 포커스 + InputMethodManager)
+                keyboard: {
+                  show: function () { return call(function () { A.showKeyboard(); }); },
+                  hide: function () { return call(function () { A.hideKeyboard(); }); }
                 },
                 // 이 폰 원격 허용 (안드로이드 에이전트): 상태 조회와 설정 화면 열기
                 agent: {
@@ -124,6 +206,7 @@ class MainActivity : Activity() {
     private var backCallback: Any? = null
     private val main = Handler(Looper.getMainLooper())
     private lateinit var agentChip: TextView
+    private lateinit var saver: DownloadSaver
     private var imeVisible = false
 
     // ── 수명 ────────────────────────────────────────────────
@@ -152,6 +235,7 @@ class MainActivity : Activity() {
         }
 
         WebView.setWebContentsDebuggingEnabled((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+        saver = DownloadSaver(this)
         createWebView()
         createAgentChip()
         registerBack()
@@ -175,6 +259,8 @@ class MainActivity : Activity() {
         super.onResume()
         webView.onResume()
         if (inViewer) applyViewerMode()
+        // 다른 화면(설정·파일 선택)에서 돌아와도 웹뷰가 포커스를 가져야 웹의 입력칸 focus() 로 키보드가 뜬다
+        if (customView == null) webView.requestFocus()
         main.post(chipTicker)
     }
 
@@ -189,6 +275,7 @@ class MainActivity : Activity() {
             (backCallback as? OnBackInvokedCallback)?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
         }
         KeepAliveService.stop(this)
+        saver.abortAll()
         root.removeView(webView)
         webView.destroy()
         super.onDestroy()
@@ -224,6 +311,7 @@ class MainActivity : Activity() {
         webView.setBackgroundColor(BG)
         webView.isFocusable = true
         webView.isFocusableInTouchMode = true
+        webView.requestFocus()
         webView.overScrollMode = View.OVER_SCROLL_NEVER
         webView.isHorizontalScrollBarEnabled = false
         webView.isVerticalScrollBarEnabled = false
@@ -290,6 +378,20 @@ class MainActivity : Activity() {
                 createWebView()
                 loadStart()
                 return true
+            }
+        }
+
+        // <a download> 등 내려받기: blob: 은 JS 다리로 읽어 저장 (보통은 위 클릭 가로채기가 먼저 처리), data: 는 바로 저장
+        webView.setDownloadListener { url, _, contentDisposition, mimetype, _ ->
+            val name = URLUtil.guessFileName(url, contentDisposition, mimetype)
+            when {
+                url.startsWith("blob:") -> webView.evaluateJavascript(
+                    "window.taildeskNative && window.taildeskNative.saveUrl && " +
+                        "window.taildeskNative.saveUrl(${JSONObject.quote(url)}, ${JSONObject.quote(name)}).catch(function(){})",
+                    null,
+                )
+                url.startsWith("data:") -> saver.saveDataUrl(url, name)
+                else -> openExternal(Uri.parse(url))
             }
         }
 
@@ -549,6 +651,27 @@ class MainActivity : Activity() {
         }
     }
 
+    // ── 소프트 키보드 ───────────────────────────────────────
+
+    private fun showKeyboard() {
+        if (customView != null) return
+        webView.requestFocus()
+        val imm = getSystemService(InputMethodManager::class.java)
+        if (Build.VERSION.SDK_INT >= 30) {
+            webView.windowInsetsController?.show(android.view.WindowInsets.Type.ime())
+        }
+        imm.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT)
+        // 웹의 focus() 와 입력 연결이 같은 프레임에 안 잡히는 경우가 있어 한 번 더
+        main.postDelayed({
+            if (!imeVisible) imm.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT)
+        }, 150)
+    }
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(InputMethodManager::class.java)
+        imm.hideSoftInputFromWindow(webView.windowToken, 0)
+    }
+
     // ── 네이티브 다리 ───────────────────────────────────────
 
     private fun seedHosts(): List<String> {
@@ -591,6 +714,32 @@ class MainActivity : Activity() {
                 val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("TailDesk", text ?: ""))
             }
+        }
+
+        // ── 파일 저장 (DownloadSaver). 자바스크립트 다리 스레드에서 차례로 불린다 ──
+        @JavascriptInterface
+        fun saveBegin(name: String?, mime: String?): String = saver.begin(name ?: "", mime ?: "") ?: ""
+
+        @JavascriptInterface
+        fun saveWrite(id: String?, b64: String?): Boolean = saver.write(id ?: "", b64 ?: "")
+
+        @JavascriptInterface
+        fun saveEnd(id: String?, name: String?): String = saver.end(id ?: "", name ?: "").toString()
+
+        @JavascriptInterface
+        fun saveAbort(id: String?) = saver.abort(id ?: "")
+
+        @JavascriptInterface
+        fun saveFailed(msg: String?) = saver.failed(msg ?: "")
+
+        @JavascriptInterface
+        fun showKeyboard() {
+            main.post { this@MainActivity.showKeyboard() }
+        }
+
+        @JavascriptInterface
+        fun hideKeyboard() {
+            main.post { this@MainActivity.hideKeyboard() }
         }
 
         @JavascriptInterface
