@@ -1,0 +1,20 @@
+[package]
+name = "taildesk-agent-mac"
+description = "TailDesk 맥 에이전트: ScreenCaptureKit 캡처, CGEvent 입력, 배너"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "taildesk-agent"
+path = "src/main.rs"
+
+[dependencies]
+taildesk-proto.workspace = true
+taildesk-media.workspace = true
+taildesk-agent-core.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

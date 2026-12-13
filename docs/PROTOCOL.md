@@ -1,0 +1,164 @@
+# TailDesk 통신 규약 (v1)
+
+정본은 Rust 타입 `crates/proto/src/*.rs`. 이 문서는 웹 클라이언트·앱 개발용 요약.
+JSON 필드는 camelCase, 메시지 종류는 `"t"`.
+
+## 0. 주소
+
+- 에이전트: `http://<호스트>:47800` (호스트 = MagicDNS 이름 `hp-windows` 또는 테일넷 IP `100.x.y.z`)
+- 테일넷 주소·루프백이 아니면 거절. 모든 HTTP 응답에 `Access-Control-Allow-Origin: *`
+  (+ `Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS`, `Access-Control-Allow-Headers: content-type`).
+
+## 1. 시그널링 — `GET /ws` (WebSocket, 텍스트 JSON)
+
+```
+클라 → {"t":"hello","client":{"name":"맥북","platform":"macos","app":"web"},"viewOnly":false,"version":1}
+에이전트 → {"t":"welcome","sessionId":"s-…","host":{HostInfo},"you":{SessionInfo}}
+에이전트 → {"t":"offer","sdp":"v=0…"}
+클라 → {"t":"answer","sdp":"v=0…"}
+양쪽 → {"t":"ice","candidate":{"candidate":"candidate:…","sdpMid":"0","sdpMLineIndex":0,"usernameFragment":"…"}}
+클라 → {"t":"bye"}                       (정상 종료)
+에이전트 → {"t":"kicked","reason":"맥북(tndnjstl@) 님이 연결을 끊었습니다"}  후 소켓 닫음
+에이전트 → {"t":"error","message":"…"}
+```
+
+- **에이전트가 offer** 를 만든다: 비디오 m-line 하나(sendonly, H.264 `packetization-mode=1;profile-level-id=42e01f;level-asymmetry-allowed=1`)
+  + 데이터채널 3개 (에이전트가 생성, 클라는 `ondatachannel` 로 받음).
+- 클라는 STUN/TURN 없이 `new RTCPeerConnection({iceServers: []})`.
+- trickle ICE. 에이전트는 테일넷 주소 후보만 보낸다.
+- WebSocket 이 끊기면 세션 종료. 클라는 끊기면 3초 뒤 재접속 시도(단, `kicked` 받았으면 재접속 안 함).
+
+## 2. 데이터채널
+
+| 이름 | 설정 | 방향 |
+|---|---|---|
+| `input` | ordered, reliable | 클라 → 에이전트 |
+| `control` | ordered, reliable | 양방향 |
+| `file` | ordered, reliable | 클라 → 에이전트 (텍스트 JSON + 바이너리) |
+
+### 2.1 input (`proto::InputEvent`)
+
+| 메시지 | 뜻 |
+|---|---|
+| `{"t":"mm","x":0.5,"y":0.5}` | 마우스 이동. **현재 화면 기준 0~1** |
+| `{"t":"md","b":0}` / `{"t":"mu","b":0}` | 버튼 누름/뗌. b = W3C `MouseEvent.button` (0 왼쪽, 1 가운데, 2 오른쪽, 3 뒤로, 4 앞으로) |
+| `{"t":"wh","dx":0,"dy":120}` | 휠. 120 = 한 칸. dy 양수 = 아래로(브라우저 deltaY 방향). 픽셀 단위 휠은 `px * 1.2` 정도로 환산 |
+| `{"t":"kd","c":"KeyA"}` / `{"t":"ku","c":"KeyA"}` | 키. c = W3C `KeyboardEvent.code`. 한/영 = `Lang1`, 한자 = `Lang2` |
+| `{"t":"txt","s":"안녕"}` | 유니코드 문자열 입력 (IME 조합 결과, 모바일 키보드, 붙여넣기 타이핑) |
+| `{"t":"sas"}` | Ctrl+Alt+Del |
+| `{"t":"rel"}` | 눌린 키·버튼 모두 떼기 (창이 포커스 잃을 때 클라가 보냄) |
+
+키 처리 권장: 데스크톱 브라우저는 `keydown/keyup` 의 `code` 를 그대로 보냄 (조합 중 `isComposing`/`keyCode 229` 는 무시하고
+`compositionend` 의 문자열을 `txt` 로). 모바일 소프트 키보드는 `input` 이벤트 문자열을 `txt` 로, Enter/Backspace 등은 kd/ku.
+
+### 2.2 control
+
+에이전트 → 클라 (`proto::AgentControl`):
+
+| 메시지 | 뜻 |
+|---|---|
+| `{"t":"displays","list":[DisplayInfo],"current":0}` | 화면 목록 (접속 직후 + 바뀔 때) |
+| `{"t":"cursor","id":"…","png":"<base64>","hx":3,"hy":3,"w":32,"h":32}` | 새 커서 모양 (처음 보는 id) |
+| `{"t":"cursorId","id":"…"}` | 이미 받은 모양으로 바뀜 |
+| `{"t":"cpos","x":0.5,"y":0.5,"vis":true}` | 원격 커서 위치 (0~1) |
+| `{"t":"clip","text":"…"}` | 원격 클립보드 텍스트 바뀜 |
+| `{"t":"sessions","list":[SessionInfo],"selfId":"s-…"}` | 이 PC 의 모든 세션 (접속 직후 + 바뀔 때) |
+| `{"t":"state","state":DesktopState}` | 로그인 화면/잠금/사용자 전환 등 |
+| `{"t":"quality","maxBitrate":8000000,"maxFps":30,"scale":1.0}` | 적용된 품질 |
+| `{"t":"viewOnly","on":true}` | 내 세션 보기 전용 상태 |
+| `{"t":"notice","level":"info","text":"…"}` | 알림 |
+| `{"t":"fileStatus","id":"…","ok":true,"path":"C:\\Users\\mira\\Downloads\\a.zip","received":123}` | 파일 결과 |
+| `{"t":"pong","ts":123.4}` | ping 응답 (지연 측정) |
+
+클라 → 에이전트 (`proto::ClientControl`):
+
+| 메시지 | 뜻 |
+|---|---|
+| `{"t":"display","id":1}` | 송출 화면 바꾸기 (모든 시청자 공통) |
+| `{"t":"clip","text":"…"}` | 원격 클립보드에 넣기 |
+| `{"t":"kf"}` | 키프레임 요청 |
+| `{"t":"quality","maxBitrate":4000000,"maxFps":30,"scale":0.75}` | 품질 (null 은 그대로) |
+| `{"t":"kick","id":"s-…"}` | 세션 끊기 |
+| `{"t":"viewOnly","on":true}` | 내 세션 보기 전용 |
+| `{"t":"ping","ts":123.4}` | |
+
+### 2.3 file
+
+1. 텍스트 `{"t":"begin","id":"f1","name":"a.zip","size":12345}`
+2. 바이너리 메시지 여러 개 (각 ≤ 64KiB). `bufferedAmount` 가 1MiB 넘으면 `bufferedamountlow` 기다리기.
+3. 텍스트 `{"t":"end","id":"f1"}` (취소는 `{"t":"cancel","id":"f1"}`)
+4. 결과는 control 의 `fileStatus`. 저장 위치 = 원격 PC 콘솔 사용자의 다운로드 폴더(이름 겹치면 ` (1)`).
+
+## 3. 공통 객체
+
+```jsonc
+// DisplayInfo — 물리 픽셀, 가상 데스크톱 좌표
+{"id":0,"name":"\\\\.\\DISPLAY1","x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"primary":true}
+// SessionInfo
+{"id":"s-…","kind":"viewer"|"ai","device":"macbook-pro","user":"tndnjstl@github","addr":"100.127.226.94",
+ "client":{"name":"…","platform":"macos","app":"web"},"viewOnly":false,"since":1765600000000,"lastActive":1765600000000}
+// DesktopState
+{"desktop":"default"|"winlogon"|"screensaver"|"login"|"unknown","sessionId":1,"user":"mira","locked":false,"capturing":true}
+// HostInfo (/api/info, welcome.host)
+{"name":"hp-windows","hostname":"DESKTOP-JOSC2C7","os":"windows","osVersion":"…","version":"0.1.0","protocol":1,
+ "tailscaleIps":["100.126.63.121"],"dnsName":"hp-windows.tail….ts.net","displays":[…],"currentDisplay":0,
+ "state":{…},"sessions":[…]}
+```
+
+## 4. HTTP API
+
+| 메서드 · 경로 | 요청 | 응답 |
+|---|---|---|
+| `GET /api/info` | | HostInfo |
+| `GET /api/sessions` | | `[SessionInfo]` |
+| `DELETE /api/sessions/{id}` | | `{"ok":true}` (AI 세션이면 그 주소 10분 차단) |
+| `GET /api/peers` | | `{"peers":[PeerInfo]}` — tailscale status + 온라인 기기마다 `/api/info` (짧은 타임아웃) |
+| `GET /api/screenshot?display=0&scale=0.5&format=png\|jpeg&quality=80` | | 이미지. 헤더 `X-TailDesk-Width/Height`(원본), `X-TailDesk-Image-Width/Height`, `X-TailDesk-Display`, `X-TailDesk-Scale` |
+| `POST /api/input` | `{"display":0,"scale":0.5,"actions":[Action…]}` | `{"ok":true}` |
+| `GET /api/clipboard` | | `{"text":"…"}` |
+| `POST /api/clipboard` | `{"text":"…"}` | `{"ok":true}` |
+| `GET /` (그 외 경로) | | 내장 웹 클라이언트 (SPA, 없는 경로는 index.html) |
+
+PeerInfo: `{"name":"hp-windows","dnsName":"…","ip":"100.126.63.121","os":"windows","online":true,"isSelf":false,"taildesk":HostInfo|없음}`
+
+Action (`"type"` 으로 구분, 좌표 = 원본 화면 픽셀, `scale` 을 주면 그 배율 스크린샷 기준):
+
+```jsonc
+{"type":"move","x":100,"y":200}
+{"type":"click","x":100,"y":200,"button":"left"|"right"|"middle","count":1}   // x,y 생략 = 현재 위치
+{"type":"down","button":"left"} {"type":"up","button":"left"}
+{"type":"scroll","x":500,"y":500,"dy":3}           // 칸 단위, 양수 = 아래
+{"type":"drag","fromX":10,"fromY":10,"toX":300,"toY":300}
+{"type":"type","text":"안녕하세요"}
+{"type":"key","combo":"ctrl+c"}                     // "ctrl+alt+del" 은 SAS, "win+r", "alt+f4", "hangul" …
+{"type":"keyDown","key":"shift"} {"type":"keyUp","key":"shift"}
+{"type":"wait","ms":300}
+```
+
+키 이름 규칙은 `proto::keys::code_for` / `parse_combo`.
+
+오류: 4xx/5xx + `{"error":"…"}`. 테일넷 밖 주소는 403.
+
+## 5. 네이티브 다리 (앱 안의 웹 클라이언트, 선택)
+
+앱(WebView)이 `window.taildeskNative` 를 넣어주면 웹 클라이언트가 쓴다. 없으면 웹만으로 동작.
+
+```ts
+interface TaildeskNative {
+  platform: "macos" | "windows" | "android";
+  app: "mac-app" | "win-app" | "android-app";
+  /** tailscale status 결과 (기기 목록). 못 하면 null → 웹 클라이언트가 알려진 에이전트의 /api/peers 사용 */
+  peers(): Promise<{ name: string; dnsName: string; ip: string; os: string; online: boolean; isSelf: boolean }[] | null>;
+  clipboardRead(): Promise<string>;
+  clipboardWrite(text: string): Promise<void>;
+  /** 기본 호스트 목록 (안드로이드 등 tailscale CLI 가 없는 곳) */
+  seedHosts?(): Promise<string[]>;
+}
+```
+
+- 안드로이드(WebView)는 `addJavascriptInterface` 로 동기 메서드를 노출하므로, 앱이 위 Promise 모양으로 감싸는 JS 를 주입한다.
+- 윈도우 앱은 웹 클라이언트를 `http://127.0.0.1:<포트>` 에서 서빙하고 같은 출처의 `GET /api/peers`(로컬 tailscale) 를 제공한다
+  → 웹 클라이언트는 다리가 없으면 **같은 출처 `/api/peers`** 를 먼저 시도한다.
+
+웹 클라이언트의 호스트 찾기 순서: ① `taildeskNative.peers()` ② 같은 출처 `/api/peers` ③ 저장된 호스트들의 `/api/peers`
+④ `taildeskNative.seedHosts()` / 설정에서 직접 입력한 호스트.

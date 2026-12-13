@@ -1,0 +1,11 @@
+# 윈도우용은 맥에서 llvm-mingw 로 교차 빌드 (MSVC 불필요)
+[target.x86_64-pc-windows-gnullvm]
+linker = "/Users/tndnjstl/.local/toolchains/llvm-mingw/bin/x86_64-w64-mingw32-clang"
+rustflags = ["-C", "target-feature=+crt-static", "-L", "native=/Users/tndnjstl/.local/toolchains/llvm-mingw/x86_64-w64-mingw32/lib"]
+
+[env]
+# C++ 런타임(libc++)을 exe 안에 정적으로 넣는다 → HP 에 DLL 없이 실행
+CXXSTDLIB_x86_64_pc_windows_gnullvm = "static=c++"
+CC_x86_64_pc_windows_gnullvm = "/Users/tndnjstl/.local/toolchains/llvm-mingw/bin/x86_64-w64-mingw32-clang"
+CXX_x86_64_pc_windows_gnullvm = "/Users/tndnjstl/.local/toolchains/llvm-mingw/bin/x86_64-w64-mingw32-clang++"
+AR_x86_64_pc_windows_gnullvm = "/Users/tndnjstl/.local/toolchains/llvm-mingw/bin/x86_64-w64-mingw32-ar"

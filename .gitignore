@@ -1,0 +1,13 @@
+/target/
+/target-*/
+node_modules/
+/client/dist/
+.DS_Store
+*.log
+/apps/client-android/.gradle/
+/apps/client-android/build/
+/apps/client-android/app/build/
+/apps/client-android/local.properties
+/apps/client-mac/build/
+/dist/
+.env

@@ -1,0 +1,20 @@
+[package]
+name = "taildesk-agent-win"
+description = "TailDesk 윈도우 에이전트: LocalSystem 서비스 + 콘솔 세션 헬퍼 (DXGI 캡처, SendInput, 배너)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "taildesk-agent"
+path = "src/main.rs"
+
+[dependencies]
+taildesk-proto.workspace = true
+taildesk-media.workspace = true
+taildesk-agent-core.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

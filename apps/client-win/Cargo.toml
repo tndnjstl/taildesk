@@ -1,0 +1,13 @@
+[package]
+name = "taildesk-client-win"
+description = "TailDesk 윈도우 클라이언트: 웹 클라이언트를 127.0.0.1 에서 서빙하고 Edge 앱 창으로 연다"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "TailDesk"
+path = "src/main.rs"
+
+[dependencies]

@@ -1,0 +1,19 @@
+[package]
+name = "taildesk-cli"
+description = "taildesk CLI: AI·사람이 터미널(ssh 포함)에서 원격 화면 보기·조작"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "taildesk"
+path = "src/main.rs"
+
+[dependencies]
+taildesk-proto.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+ureq.workspace = true
+base64.workspace = true
