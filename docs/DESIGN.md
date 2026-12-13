@@ -25,8 +25,15 @@
                                                      └ agent-android: JNI ⇄ Kotlin (MediaCodec·접근성)
 ```
 
-- 중앙 서버 없음. 기기 찾기 = `tailscale status --json`, 상대 확인 = `tailscale whois --json <ip>`.
-- STUN/TURN 없음. ICE 후보는 테일넷 주소만 (브라우저의 mDNS 후보는 prflx 로 해결).
+- 기본은 중앙 서버 없이 직접: 기기 찾기 = `tailscale status --json`, 상대 확인 = `tailscale whois --json <ip>`.
+  ICE 후보는 테일넷 주소만 (브라우저의 mDNS 후보는 prflx 로 해결).
+- 선택: **TailDesk 서버**(han-ubuntu, 아래) — 기기 목록·접속 기록·서버 경유 시그널링·TURN 릴레이. 꺼져 있어도 직접 접속은 그대로.
+
+```
+ 클라이언트 ──(1) 직접 ws://PC:47800/ws ───────────────▶ 에이전트
+     │      └(2) 3초 안에 안 되면 ws://서버:47900/ws/{기기} ──▶ 서버 ══ 상시 연결(/agent) ══ 에이전트
+     └── WebRTC: 테일넷 직접 UDP, 안 되면 서버 TURN(3478) 릴레이 ──────────────────────────▶
+```
 
 ## 저장소 구성
 
@@ -36,6 +43,7 @@
 | `crates/media` | BGRA 축소·I420 변환, H.264 인코더(openh264), PNG/JPEG, 커서 PNG | 기반(완료) |
 | `crates/agent-core` | 서버·게이트·whois·피어·WebRTC·세션·AI API·내장 클라이언트·가짜 데스크톱 | core |
 | `crates/cli` | `taildesk` CLI | core |
+| `crates/server` | TailDesk 서버 (랑데부·TURN·접속 기록·대시보드·설치 파일) + `deploy/server` (docker) | server |
 | `crates/agent-win` | 윈도우 서비스 + 세션 헬퍼 + 설치 | windows |
 | `crates/agent-mac` | 맥 에이전트 + .app 패키징 | mac |
 | `crates/agent-android` | 안드로이드 에이전트 (JNI 공유 라이브러리, 앱에 포함) | android |
@@ -60,6 +68,24 @@
 - 배너: 세션 목록이 바뀔 때마다 `Banner{sessions}` (AI 포함). 배너의 끊기 → `KickRequest{id}`.
 - 파일: `file` 채널로 받은 파일을 `GetDownloadDir` 로 받은 폴더에 저장.
 - 가짜 데스크톱(`testdesk`): 실제 플랫폼 없이 코어·클라이언트를 개발·시험하기 위한 움직이는 그림.
+
+## TailDesk 서버 (server)
+
+RustDesk 의 hbbs(랑데부)+hbbr(릴레이)를 내 테일넷 안에서. 바이너리 `taildesk-server`, han-ubuntu 에서 docker 컨테이너
+`taildesk-server` (network_mode host, restart unless-stopped, `~/taildesk/server/`, 배포 `scripts/deploy-server.sh`).
+
+- **랑데부**: 에이전트가 `/agent` 로 상시 연결(HostInfo·30초 하트비트·세션 시작/끝, 지수 백오프 재연결).
+  레지스트리(이름·IP·OS·버전·상태·세션·마지막으로 본 시각)는 `devices.json` 에 남고, 서버 자신의 `tailscale status` 로
+  TailDesk 가 없는 기기도 목록에 넣는다. 서버를 모르는 예전 에이전트는 `:47800/api/info` 로 확인해 보여 준다.
+- **서버 경유 시그널링**: 클라가 `/ws/{기기}` 로 붙으면 서버가 `tailscale whois` 로 접속자를 확인하고 그 에이전트의 상시 연결로
+  시그널을 중계한다. 에이전트 쪽은 시그널링 전송을 추상화(`SigSink`/`SigStream`)해 직접·경유가 같은 세션 코드를 쓴다.
+- **릴레이**: webrtc-rs `turn` 크레이트로 내장 TURN (UDP 3478 + TCP 3478 — TCP 는 연결마다 STUN/ChannelData 프레이밍 어댑터),
+  릴레이 포트 49160-49200, TURN REST 시간 제한 자격(HMAC, 3일). 테일넷·루프백이 아닌 상대로는 할당·중계 안 함 (열린 릴레이 방지).
+  에이전트(webrtc-rs)는 UDP TURN 만 쓴다. 클라이언트는 `/api/ice` 를 받아 `RTCPeerConnection` 에 넣는다.
+- **접속 기록**: `history.jsonl` (세션 시작·끝 한 줄씩, 5000건 상한, 4MiB 넘으면 다시 씀). 에이전트가 다시 붙으면 진행 중 기록을 맞춘다.
+- 웹 대시보드(`client/dist` 내장, '접속 기록' 화면)와 `/download/` (APK·윈도우·맥 설치 파일).
+- 데이터 폴더(`~/taildesk/server/data`): `turn-secret`(처음 실행 때 생성, 0600), `history.jsonl`, `devices.json`, `download/`.
+- 보안: 테일넷 주소·루프백에만 바인드(tailscaled 가 늦게 떠도 IP_FREEBIND), 모든 HTTP/WS 요청과 TURN 패킷의 원격 주소를 다시 확인.
 
 ## 윈도우 에이전트 (agent-win)
 
@@ -154,7 +180,10 @@ taildesk click X Y | dclick X Y | rclick X Y | move X Y | drag X1 Y1 X2 Y2 | scr
 taildesk type "텍스트" | key ctrl+c | key ctrl+alt+del
 taildesk clip get | clip set "텍스트"
 taildesk info | sessions | kick <id> | hosts
+taildesk devices | history [--device 기기] [--limit N]      # TailDesk 서버 (--server, TAILDESK_SERVER)
 ```
+
+`--host` 이름을 DNS 로 못 찾으면 TailDesk 서버의 기기 목록에서 IP(·에이전트 포트)를 찾는다.
 
 ## 보안 메모
 

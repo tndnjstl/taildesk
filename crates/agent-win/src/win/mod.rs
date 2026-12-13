@@ -90,7 +90,7 @@ fn run_console(args: &[String]) -> anyhow::Result<()> {
 
     logging::init_console();
     helper::set_dpi_awareness();
-    let mut cfg = AgentConfig { os: "windows".into(), os_version: util::os_version(), ..Default::default() };
+    let mut cfg = AgentConfig { os: "windows".into(), os_version: util::os_version(), server: taildesk_agent_core::settings::server(), ..Default::default() };
     if let Some(p) = arg_value(args, "--port") {
         cfg.port = p.parse()?;
     }

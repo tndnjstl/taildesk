@@ -2725,6 +2725,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "taildesk-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "clap",
+ "futures",
+ "mime_guess",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "socket2 0.6.7",
+ "taildesk-agent-core",
+ "taildesk-proto",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "turn",
+ "ureq",
+ "uuid",
+ "webrtc-util",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"

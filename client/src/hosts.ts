@@ -1,11 +1,13 @@
 // 호스트 주소·저장·HTTP API·기기 찾기.
 //
-// 찾기 순서 (docs/PROTOCOL.md 5장):
+// 찾기 순서 (docs/PROTOCOL.md 5장·6장):
+//  ⓪ TailDesk 서버의 /api/devices (server.ts)
 //  ① taildeskNative.peers()  ② 같은 출처 /api/peers  ③ 저장된 호스트들의 /api/peers
 //  ④ taildeskNative.seedHosts() / 직접 입력한 호스트
 // 저장·시드 호스트는 피어 목록에 없으면 /api/info 로 따로 확인해 카드로 보여 준다.
 import { native, sameOriginUsable } from './env';
 import { DEFAULT_PORT, type HostInfo, type PeerInfo, type PeersResponse } from './proto';
+import { serverDevices, serverKick, serverLabel, type DeviceInfo } from './server';
 
 // ── 주소 ────────────────────────────────────────────────────
 
@@ -119,7 +121,13 @@ export const api = {
     return r.peers;
   },
   async kick(key: string, id: string): Promise<void> {
-    await fetchJson(`${hostBase(key)}/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE', timeout: 4000 });
+    try {
+      await fetchJson(`${hostBase(key)}/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE', timeout: 4000 });
+    } catch (e) {
+      // 에이전트에 직접 닿지 않으면 TailDesk 서버를 통해
+      if (e instanceof HttpError && e.status === 0 && (await serverKick(key, id).catch(() => false))) return;
+      throw e;
+    }
   },
 };
 
@@ -203,12 +211,14 @@ export interface HostEntry {
   reach: Reach;
   error?: string;
   aliases: string[];
+  /** 에이전트가 TailDesk 서버에 연결돼 있음 (직접 안 되면 서버 경유 가능) */
+  registered?: boolean;
 }
 
 export interface Discovery {
   hosts: HostEntry[];
   /** 기기 목록을 어디서 얻었나 */
-  source: 'native' | 'origin' | 'saved' | 'seed' | 'none';
+  source: 'server' | 'native' | 'origin' | 'saved' | 'seed' | 'none';
   sourceLabel: string;
 }
 
@@ -273,6 +283,30 @@ async function originAgent(): Promise<{ key: string; info: HostInfo } | null> {
   }
 }
 
+/** 서버 목록의 기기 → 카드 */
+function serverEntry(d: DeviceInfo): HostEntry | null {
+  const key = normHost(d.id);
+  if (!key) return null;
+  const t = d.taildesk;
+  // 기본 포트가 아닌 에이전트(시험용 등)는 이름으로 저장 호스트와 짝짓지 않는다
+  const names = splitKey(key).port === DEFAULT_PORT ? [d.name, d.dnsName, d.dnsName?.split('.')[0], d.ip, ...(t?.tailscaleIps || []), t?.name, t?.hostname, t?.dnsName] : [];
+  return {
+    key,
+    name: t?.name || d.name || key,
+    detail: key !== normHost(d.ip || '') ? [key, d.dnsName].filter(Boolean).join(' · ') : d.dnsName || d.ip || '',
+    os: normOs(t?.os || d.os),
+    online: !!d.online,
+    thisDevice: !!d.isYou,
+    saved: false,
+    seed: false,
+    info: t ?? null,
+    reach: t ? 'ok' : 'none',
+    error: d.problems?.length ? d.problems.join(' / ') : undefined,
+    aliases: [...new Set([key, ...names.filter((x): x is string => !!x).map((x) => x.toLowerCase().replace(/\.$/, ''))])],
+    registered: d.registered,
+  };
+}
+
 export async function discover(): Promise<Discovery> {
   const nat = native();
   const saved = savedHosts();
@@ -293,8 +327,15 @@ export async function discover(): Promise<Discovery> {
   let trusted = false;
   let source: Discovery['source'] = 'none';
 
+  // ⓪ TailDesk 서버
+  const srv = await serverDevices();
+  if (srv) {
+    peers = [];
+    source = 'server';
+  }
+
   // ① 네이티브 다리
-  if (nat && typeof nat.peers === 'function') {
+  if (!peers && nat && typeof nat.peers === 'function') {
     try {
       const p = await withTimeout(nat.peers(), 5000);
       if (Array.isArray(p)) {
@@ -350,6 +391,11 @@ export async function discover(): Promise<Discovery> {
     byKey.set(e.key, e);
     entries.push(e);
   };
+
+  for (const d of srv?.devices || []) {
+    const e = serverEntry(d);
+    if (e) add(e);
+  }
 
   const probes: Promise<void>[] = [];
   for (const p of peers || []) {
@@ -464,6 +510,7 @@ export async function discover(): Promise<Discovery> {
   entries.sort((a, b) => rank(a) - rank(b) || Number(a.thisDevice) - Number(b.thisDevice) || a.name.localeCompare(b.name, 'ko'));
 
   const labels: Record<Discovery['source'], string> = {
+    server: `TailDesk 서버 ${serverLabel(srv?.server ?? null)} 의 기기 목록`,
     native: '앱이 알려 준 테일넷 기기 목록',
     origin: providerKey ? `${providerKey} 에이전트의 테일넷 기기 목록` : '이 앱의 테일넷 기기 목록',
     saved: `${providerKey} 에이전트의 테일넷 기기 목록`,

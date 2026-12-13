@@ -1,8 +1,11 @@
 // 연결 계층 (docs/PROTOCOL.md 1~2장).
 // WebSocket 시그널링 → RTCPeerConnection(에이전트가 offer) → 데이터채널 input/control/file(+fs) + H.264 영상.
 // 끊기면 3초 뒤 재접속 (kicked 를 받았으면 재접속하지 않음). control 의 ping/pong 으로 RTT 측정.
+// TailDesk 서버(6장): 자동이면 직접 먼저, 3초 안에 원격 PC 가 답하지 않으면 서버 경유 시그널링(ws://서버/ws/{기기}).
+// ICE 서버는 서버의 /api/ice (TURN). 'TURN 강제' 설정이면 iceTransportPolicy=relay.
 import { clientInfo } from './env';
 import { wsUrl } from './hosts';
+import { cachedIceServers, iceServers, linkMode, relayUrl, type LinkMode } from './server';
 import {
   PROTOCOL_VERSION,
   type AgentControl,
@@ -46,6 +49,8 @@ export interface SessionHandlers {
 
 const RECONNECT_MS = 3000;
 const PING_MS = 2000;
+/** 직접 접속이 이만큼 안 되면 서버 경유로 */
+const FALLBACK_MS = 3000;
 
 export class RemoteSession {
   status: Status = 'connecting';
@@ -63,6 +68,8 @@ export class RemoteSession {
   lastRtt = 0;
   kickedReason = '';
   everConnected = false;
+  /** 지금 시그널링 경로: 원격 PC 직접 / TailDesk 서버 경유 */
+  route: 'direct' | 'server' = 'direct';
 
   private ws: WebSocket | null = null;
   private gen = 0;
@@ -73,6 +80,12 @@ export class RemoteSession {
   private pingTimer = 0;
   private disconnectTimer = 0;
   private lastError = '';
+  private mode: LinkMode = 'auto';
+  private welcomed = false;
+  private triedServer = false;
+  private directError = '';
+  private fallbackTimer = 0;
+  private ice: RTCIceServer[] = [];
 
   constructor(
     readonly key: string,
@@ -135,12 +148,60 @@ export class RemoteSession {
     this.teardown();
     const gen = ++this.gen;
     this.lastError = '';
+    this.welcomed = false;
+    this.triedServer = false;
+    this.directError = '';
+    this.mode = linkMode();
+    this.ice = this.mode === 'direct' ? [] : cachedIceServers();
     this.setStatus(this.everConnected || this.attempts > 0 ? 'reconnecting' : 'connecting', '연결하는 중…');
+    if (this.mode === 'server' || this.mode === 'turn') {
+      void this.viaServer(gen, false);
+      return;
+    }
+    this.openWs(gen, wsUrl(this.key), 'direct');
+    if (this.mode === 'auto') {
+      // TURN 자격을 미리 받아 두고, 원격 PC 가 3초 안에 답하지 않으면 서버를 거쳐 다시 시도
+      void iceServers().then((list) => {
+        if (gen === this.gen && !this.pc) this.ice = list;
+      });
+      this.fallbackTimer = window.setTimeout(() => {
+        if (gen === this.gen && !this.welcomed) void this.viaServer(gen, true);
+      }, FALLBACK_MS);
+    }
+  }
+
+  /** TailDesk 서버 경유 시그널링. fallback = 직접 접속이 안 돼서 넘어옴 */
+  private async viaServer(gen: number, fallback: boolean): Promise<void> {
+    clearTimeout(this.fallbackTimer);
+    if (this.triedServer) return;
+    this.triedServer = true;
+    this.setStatus(this.status, fallback ? '직접 연결이 안 돼 TailDesk 서버를 거쳐 연결하는 중…' : 'TailDesk 서버를 거쳐 연결하는 중…');
+    const [url, ice] = await Promise.all([relayUrl(this.key), iceServers()]);
+    if (gen !== this.gen) return;
+    if (!url) {
+      // 서버가 없으면 직접 시도를 계속 기다린다 (이미 끊겼으면 재접속 대기)
+      if (fallback && this.ws) return;
+      this.lost(fallback ? `${this.directError || '에이전트에 연결할 수 없습니다'} (TailDesk 서버도 연결 안 됨)` : 'TailDesk 서버에 연결할 수 없습니다');
+      return;
+    }
+    if (this.mode === 'turn' && !ice.length) {
+      this.lost('TURN 자격을 받지 못했습니다 (서버에 TURN 이 없음)');
+      return;
+    }
+    this.ice = ice;
+    this.openWs(gen, url, 'server');
+  }
+
+  private openWs(gen: number, url: string, route: 'direct' | 'server'): void {
+    // 앞선 시도(직접)는 버린다
+    this.dropWs();
+    this.route = route;
     let ws: WebSocket;
     try {
-      ws = new WebSocket(wsUrl(this.key));
+      ws = new WebSocket(url);
     } catch (e) {
-      this.scheduleReconnect(`주소가 올바르지 않습니다: ${(e as Error).message}`);
+      if (route === 'direct' && this.mode === 'auto') void this.viaServer(gen, true);
+      else this.scheduleReconnect(`주소가 올바르지 않습니다: ${(e as Error).message}`);
       return;
     }
     this.ws = ws;
@@ -160,8 +221,16 @@ export class RemoteSession {
       void this.onSignal(msg, gen);
     };
     ws.onclose = (ev) => {
-      if (gen !== this.gen) return;
-      const why = this.lastError || (ev.code === 1006 ? '에이전트에 연결할 수 없습니다' : '연결이 끊겼습니다');
+      if (gen !== this.gen || this.ws !== ws) return;
+      const why =
+        this.lastError || (ev.code === 1006 ? (route === 'server' ? 'TailDesk 서버를 거쳐서도 연결할 수 없습니다' : '에이전트에 연결할 수 없습니다') : '연결이 끊겼습니다');
+      // 직접 접속이 협상 전에 끊김(에이전트가 거절한 게 아니면) → 바로 서버 경유
+      if (route === 'direct' && !this.welcomed && !this.lastError && this.mode === 'auto' && !this.triedServer) {
+        this.ws = null;
+        this.directError = why;
+        void this.viaServer(gen, true);
+        return;
+      }
       this.lost(why);
     };
     ws.onerror = () => {
@@ -172,6 +241,8 @@ export class RemoteSession {
   private async onSignal(msg: AgentSignal, gen: number): Promise<void> {
     switch (msg.t) {
       case 'welcome':
+        this.welcomed = true;
+        clearTimeout(this.fallbackTimer);
         this.sessionId = msg.sessionId;
         this.host = msg.host;
         this.you = msg.you;
@@ -220,7 +291,7 @@ export class RemoteSession {
 
   private ensurePc(gen: number): RTCPeerConnection {
     if (this.pc) return this.pc;
-    const pc = new RTCPeerConnection({ iceServers: [] });
+    const pc = new RTCPeerConnection({ iceServers: this.ice, iceTransportPolicy: this.mode === 'turn' ? 'relay' : 'all' });
     this.pc = pc;
     pc.onicecandidate = (e) => {
       if (gen !== this.gen) return;
@@ -338,8 +409,22 @@ export class RemoteSession {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m));
   }
 
+  /** 시그널링 소켓만 닫기 (이벤트는 버림) */
+  private dropWs(): void {
+    if (!this.ws) return;
+    const ws = this.ws;
+    this.ws = null;
+    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+    try {
+      ws.close();
+    } catch {
+      /* 무시 */
+    }
+  }
+
   private teardown(): void {
     this.gen++;
+    clearTimeout(this.fallbackTimer);
     clearInterval(this.pingTimer);
     clearTimeout(this.disconnectTimer);
     this.pendingIce = [];
@@ -361,15 +446,6 @@ export class RemoteSession {
       }
       this.pc = null;
     }
-    if (this.ws) {
-      const ws = this.ws;
-      this.ws = null;
-      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
-      try {
-        ws.close();
-      } catch {
-        /* 무시 */
-      }
-    }
+    this.dropWs();
   }
 }

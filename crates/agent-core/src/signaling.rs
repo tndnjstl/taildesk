@@ -9,9 +9,13 @@
 //!   그래서 control 송신은 별도 태스크([`ctl_sender`])가 맡고, 세션 루프는 절대 막히지 않는다
 //!   (막히면 ICE 끊김 이벤트도 못 받아 멈춘 클라이언트가 정리되지 않는다).
 //! - 어떤 경로로 끝나든 [`ViewerGuard`] 가 세션을 목록에서 빼고(→ 배너·세션 목록 갱신, StopStream) PC 를 닫는다.
+//!
+//! 전송: 직접 온 WebSocket([`ws_handler`]) 과 TailDesk 서버 경유([`run_relayed`], `link.rs`) 가 같은 세션 코드를 쓴다
+//! ([`SigSink`]/[`SigStream`] — axum WebSocket 메시지 모양의 Sink/Stream).
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,8 +25,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::response::Response;
 use base64::Engine;
 use bytes::Bytes;
-use futures::stream::{SplitSink, SplitStream};
-use futures::{SinkExt, StreamExt};
+use futures::{Sink, SinkExt, Stream, StreamExt};
 use taildesk_proto::{
     now_ms, AgentControl, AgentSignal, ClientControl, ClientInfo, ClientSignal, CursorShape, IceCandidate, InputEvent, SessionInfo, SessionKind, DC_CONTROL,
     DC_FILE, DC_FS, DC_INPUT,
@@ -46,6 +49,7 @@ use crate::files::{file_task, FileMsg};
 use crate::fsmgr::{fs_task, FsIn};
 use crate::rtc::{candidate_address, first_mid};
 use crate::sysinfo::{truncate, who};
+use crate::tailscale::Whois;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -66,6 +70,11 @@ const CTL_QUEUE: usize = 1024;
 const CTL_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// 데이터 채널 읽기 버퍼 (메시지 하나의 최대 크기)
 const DC_READ_BUF: usize = 256 * 1024;
+
+/// 시그널링 보내는 쪽 (직접 WebSocket 의 SplitSink, 또는 서버 중계 채널)
+pub(crate) type SigSink = Pin<Box<dyn Sink<Message, Error = axum::Error> + Send>>;
+/// 시그널링 받는 쪽 (직접 WebSocket 의 SplitStream, 또는 서버 중계 채널)
+pub(crate) type SigStream = Pin<Box<dyn Stream<Item = Result<Message, axum::Error>> + Send>>;
 
 pub async fn ws_handler(State(core): State<Arc<Core>>, ConnectInfo(addr): ConnectInfo<SocketAddr>, ws: WebSocketUpgrade) -> Response {
     ws.max_message_size(1 << 20).on_upgrade(move |socket| run_session(core, socket, addr))
@@ -92,7 +101,7 @@ impl Drop for ViewerGuard {
 }
 
 struct WsOut {
-    tx: SplitSink<WebSocket, Message>,
+    tx: SigSink,
 }
 
 impl WsOut {
@@ -110,7 +119,7 @@ impl WsOut {
     }
 }
 
-async fn read_hello(rx: &mut SplitStream<WebSocket>) -> Option<(ClientInfo, bool)> {
+async fn read_hello(rx: &mut SigStream) -> Option<(ClientInfo, bool)> {
     while let Some(m) = rx.next().await {
         match m.ok()? {
             Message::Text(t) => match serde_json::from_str::<ClientSignal>(t.as_str()) {
@@ -131,7 +140,16 @@ fn sanitize_client(c: ClientInfo) -> ClientInfo {
 
 pub async fn run_session(core: Arc<Core>, socket: WebSocket, addr: SocketAddr) {
     let ip = taildesk_proto::net::canonical(addr.ip());
-    let (wtx, mut wrx) = socket.split();
+    let (wtx, wrx) = socket.split();
+    run_io(core, Box::pin(wtx), Box::pin(wrx), ip, None).await;
+}
+
+/// TailDesk 서버가 중계한 세션. 접속자 신원(`whois`)은 서버가 tailscale whois 로 확인해 준 값을 그대로 쓴다.
+pub(crate) async fn run_relayed(core: Arc<Core>, tx: SigSink, rx: SigStream, ip: IpAddr, whois: Whois) {
+    run_io(core, tx, rx, taildesk_proto::net::canonical(ip), Some(whois)).await;
+}
+
+async fn run_io(core: Arc<Core>, wtx: SigSink, mut wrx: SigStream, ip: IpAddr, relayed: Option<Whois>) {
     let mut out = WsOut { tx: wtx };
 
     let Ok(Some((client, view_only))) = tokio::time::timeout(HELLO_TIMEOUT, read_hello(&mut wrx)).await else {
@@ -139,7 +157,10 @@ pub async fn run_session(core: Arc<Core>, socket: WebSocket, addr: SocketAddr) {
         out.close().await;
         return;
     };
-    let whois = core.ts.whois(ip).await;
+    let whois = match relayed {
+        Some(w) => w,
+        None => core.ts.whois(ip).await,
+    };
     let id = new_session_id();
     let t = now_ms();
     let info = SessionInfo {
@@ -295,7 +316,8 @@ async fn ctl_sender(dc: Arc<RTCDataChannel>, mut rx: mpsc::Receiver<(bool, Strin
 }
 
 async fn setup_pc(core: &Arc<Core>, id: &str, ev_tx: mpsc::UnboundedSender<Ev>) -> anyhow::Result<Peer> {
-    let pc = Arc::new(core.api.new_peer_connection(RTCConfiguration::default()).await?);
+    // ICE 서버 = TailDesk 서버의 TURN (서버에 연결돼 있을 때만, 없으면 빈 목록 → 테일넷 직접 연결만)
+    let pc = Arc::new(core.api.new_peer_connection(RTCConfiguration { ice_servers: core.link.ice_servers(), ..Default::default() }).await?);
     let track: Arc<dyn TrackLocal + Send + Sync> = core.video.clone();
     let tr = pc
         .add_transceiver_from_track(track, Some(RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Sendonly, send_encodings: vec![] }))
@@ -423,7 +445,7 @@ async fn drive(
     id: &str,
     peer: &Peer,
     out: &mut WsOut,
-    mut wrx: SplitStream<WebSocket>,
+    mut wrx: SigStream,
     mut srx: mpsc::UnboundedReceiver<SessionMsg>,
     mut ev_rx: mpsc::UnboundedReceiver<Ev>,
     ip: IpAddr,
@@ -698,5 +720,7 @@ mod tests {
         assert!(accept_remote_candidate(&cand("candidate:1 1 udp 2122260223 192.168.0.5 5000 typ host"), true));
         assert!(!accept_remote_candidate(&cand("candidate:1 1 udp 2122260223 0b5a-41.local 5000 typ host"), true));
         assert!(!accept_remote_candidate(&cand(""), true));
+        // TURN 릴레이 후보 = 서버의 테일넷 주소 → 허용
+        assert!(accept_remote_candidate(&cand("candidate:9 1 udp 16777215 100.115.34.104 49170 typ relay raddr 100.127.226.94 rport 51000"), false));
     }
 }

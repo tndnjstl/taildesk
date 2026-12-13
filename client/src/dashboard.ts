@@ -1,9 +1,11 @@
 // 대시보드: 테일넷 기기 목록 + 각 PC 에 붙은 세션 + 끊기 + 연결.
 import { clear, clockText, h, sinceText, svg, toast } from './dom';
 import { APP_LABEL, clientInfo } from './env';
+import { historyPanel } from './history';
 import { addSavedHost, api, discover, normHost, removeSavedHost, type Discovery, type HostEntry } from './hosts';
 import { I, OS_LABEL, osIcon } from './icons';
 import type { DesktopState, SessionInfo } from './proto';
+import { serverStatusLine } from './server';
 import { settingsPanel } from './settings';
 
 const REFRESH_MS = 5000;
@@ -104,6 +106,7 @@ export function mountDashboard(root: HTMLElement): () => void {
 
   const refreshBtn = h('button.icon-btn', { title: '새로 고침', 'aria-label': '새로 고침', onclick: () => refresh(true) }, svg(I.refresh));
   const settingsBtn = h('button.icon-btn', { title: '설정', 'aria-label': '설정', onclick: () => openModal('설정', settingsPanel()) }, svg(I.settings));
+  const historyBtn = h('button.icon-btn', { title: '접속 기록', 'aria-label': '접속 기록', onclick: () => openModal('접속 기록', historyPanel()) }, svg(I.activity));
 
   const input = h('input.input', {
     type: 'text',
@@ -135,6 +138,7 @@ export function mountDashboard(root: HTMLElement): () => void {
   );
 
   const sourceLine = h('div.dash-source');
+  const serverLine = h('div.dash-server');
   const grid = h('div.grid');
   const others = h('div.grid.compact');
   const othersBox = h('details.others', null, h('summary', null, ''), others);
@@ -147,10 +151,11 @@ export function mountDashboard(root: HTMLElement): () => void {
       'header.dash-head',
       null,
       h('div.brand', null, svg(I.logo, 'logo'), h('div', null, h('h1', null, 'TailDesk'), h('div.brand-sub', null, `테일넷 원격 데스크톱 · 이 기기: ${clientInfo().name}`))),
-      h('div.head-actions', null, refreshBtn, settingsBtn),
+      h('div.head-actions', null, historyBtn, refreshBtn, settingsBtn),
     ),
     addForm,
     sourceLine,
+    serverLine,
     empty,
     grid,
     othersBox,
@@ -168,7 +173,13 @@ export function mountDashboard(root: HTMLElement): () => void {
       h(
         'div.titles',
         null,
-        h('div.name', null, e.name, e.thisDevice && h('span.badge.self', null, '이 기기')),
+        h(
+          'div.name',
+          null,
+          e.name,
+          e.thisDevice && h('span.badge.self', null, '이 기기'),
+          e.registered && h('span.badge.srv', { title: 'TailDesk 서버에 연결됨 — 직접 연결이 안 되면 서버를 거쳐 접속합니다' }, '서버'),
+        ),
         h('div.sub', null, [e.info?.hostname && e.info.hostname.toLowerCase() !== e.name.toLowerCase() ? e.info.hostname : '', e.detail].filter(Boolean).join(' · ')),
       ),
       e.info
@@ -339,6 +350,9 @@ export function mountDashboard(root: HTMLElement): () => void {
   }
 
   function renderSource(): void {
+    const sl = serverStatusLine();
+    serverLine.textContent = sl.text;
+    serverLine.className = `dash-server ${sl.level}`;
     if (!last) {
       sourceLine.textContent = '테일넷 기기를 찾는 중…';
       return;

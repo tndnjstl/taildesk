@@ -9,6 +9,7 @@
 //! - 세션 목록·끊기·보기전용, 원격 PC 배너 갱신
 //! - AI/CLI 용 HTTP API (screenshot/input/clipboard)
 //! - 내장 웹 클라이언트(`client/dist`) 제공
+//! - (설정 시) TailDesk 서버에 상시 연결: 기기 등록·접속 기록 보고·서버 경유 시그널링·TURN 자격 ([`AgentConfig::server`])
 //!
 //! 규약은 `taildesk-proto`, 설명은 `docs/PROTOCOL.md`·`docs/DESIGN.md`.
 //!
@@ -38,8 +39,10 @@ mod features;
 mod files;
 mod fsmgr;
 pub mod h264;
+mod link;
 mod rtc;
 mod server;
+pub mod settings;
 mod signaling;
 mod sysinfo;
 mod tailscale;
@@ -62,6 +65,10 @@ pub struct AgentConfig {
     /// "windows" | "macos"
     pub os: String,
     pub os_version: String,
+    /// TailDesk 서버 주소 (예 "http://100.115.34.104:47900", "han-ubuntu"). None 이면 서버 없이 직접 접속만.
+    /// 서버가 없거나 죽어 있어도 에이전트는 직접 접속으로 그대로 동작한다.
+    /// 실제 에이전트는 [`settings::server`] 로 정한다 (기본값·환경 변수·설정 파일).
+    pub server: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -73,6 +80,7 @@ impl Default for AgentConfig {
             allow_any_ip: false,
             os: std::env::consts::OS.to_string(),
             os_version: String::new(),
+            server: None,
         }
     }
 }

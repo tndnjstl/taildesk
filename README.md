@@ -20,9 +20,11 @@ AI 는 `taildesk` CLI 로 화면을 보고 조작한다. 접속 비밀번호는 
 | 맥 클라이언트 | `apps/client-mac` | `/Applications/TailDesk.app` |
 | 윈도우 클라이언트 | `apps/client-win` | `C:\Program Files\TailDesk\Client\TailDesk.exe` + 시작 메뉴 "TailDesk" |
 | 안드로이드 클라이언트 | `apps/client-android` | `dist/TailDesk.apk` |
+| TailDesk 서버 (랑데부·TURN 릴레이·접속 기록) | `crates/server`, `deploy/server` | han-ubuntu docker 컨테이너 `taildesk-server` (`http://100.115.34.104:47900/`) |
 | 공용 규약 / 화면 인코딩 | `crates/proto`, `crates/media` | |
 
 포트: 47800 (TCP: HTTP·WebSocket, UDP: WebRTC). 영상 H.264(openh264), 데이터채널로 입력·제어·파일.
+서버(han-ubuntu): 47900/tcp (HTTP·WebSocket), 3478/udp+tcp (TURN), 49160-49200/udp (릴레이).
 
 ## 쓰는 법
 
@@ -37,6 +39,26 @@ AI 는 `taildesk` CLI 로 화면을 보고 조작한다. 접속 비밀번호는 
   **클립보드 이미지** 주고받기도 된다.
 - **폰**: 트랙패드 모드(한 손가락 이동·탭 클릭·두 손가락 탭 우클릭·두 손가락 스크롤·길게 눌러 끌기)와 직접 터치 모드, 핀치 확대, 소프트 키보드·특수키 줄.
 
+## TailDesk 서버 (han-ubuntu, 선택)
+
+없어도 직접 접속은 된다. 있으면:
+
+- **기기 목록**: 에이전트가 서버에 상시 연결해 상태를 알리고, 대시보드는 서버의 목록을 먼저 쓴다 (`http://han-ubuntu:47900/` 에서도 대시보드가 열림).
+- **접속 기록**: 대시보드 오른쪽 위 '접속 기록' — 누가·언제·어느 PC 에·얼마나·어떤 앱으로·서버 경유였는지. `taildesk history` 로도.
+- **서버 경유 접속**: 직접 연결이 3초 안에 안 되면 서버를 거쳐 시그널링하고, 영상도 직접 UDP 가 안 되면 서버 TURN 으로 릴레이.
+  설정 > TailDesk 서버 에서 서버 주소(자동/끔/직접 입력)와 연결 방식(자동·직접만·서버 경유·TURN 릴레이 강제)을 바꾼다.
+- **설치 파일**: `http://han-ubuntu:47900/download/` (폰에서 APK 바로 설치).
+- 에이전트의 서버 주소: 기본 `http://100.115.34.104:47900`, 환경 변수 `TAILDESK_SERVER` 또는 설정 파일의 `"server"` 로 바꾸고, 빈 문자열이면 끈다
+  (윈도우 `%ProgramData%\TailDesk\config.json`, 맥 `~/Library/Application Support/TailDesk/config.json`).
+
+```bash
+scripts/deploy-server.sh              # 맥에서: 소스 보내기 → docker 빌드 → 재시작 → 확인 (설치 파일은 TAILDESK_DIST, 기본 dist/)
+scripts/deploy-server.sh --status     # 컨테이너 상태 + /api/info
+scripts/deploy-server.sh --logs       # 최근 로그
+scripts/deploy-server.sh --restart    # 다시 시작만
+# 우분투에서 직접: cd ~/taildesk/server && docker compose ps | logs -f | restart
+```
+
 ## AI / CLI
 
 ```bash
@@ -46,6 +68,8 @@ taildesk --host hp-windows shot --scale 0.5 -o /tmp/hp.png
 taildesk --host hp-windows click 640 360 --scale 0.5   # 같은 배율 스크린샷 기준 좌표
 taildesk --host hp-windows type "안녕하세요" ; taildesk --host hp-windows key ctrl+s
 taildesk --host hp-windows sessions ; taildesk --host hp-windows kick <세션ID>
+taildesk devices                                 # TailDesk 서버의 기기 목록 (서버 연결 여부)
+taildesk history --device hp-windows             # 접속 기록
 ```
 
 윈도우 PC 에 ssh 로 들어가서도 그대로 동작한다 (`ssh windows taildesk shot -o C:\tmp\s.png`) — CLI 는 에이전트 API 만 쓰므로
@@ -70,6 +94,10 @@ crates/agent-android/build-android.sh   # 안드로이드 에이전트 .so 만 (
 
 cargo test --workspace           # 단위·종단 시험 (가짜 데스크톱 testagent ↔ testclient, 가짜 폰)
 cargo test -p taildesk-agent-core --test chrome -- --ignored   # 실제 헤드리스 크롬 WebRTC 시험
+cargo test -p taildesk-server --test chrome_relay -- --ignored  # 크롬 ↔ 서버 경유 + TURN 릴레이 강제
+TAILDESK_TEST_SERVER=http://100.115.34.104:47900 cargo test -p taildesk-server --test chrome_relay -- --ignored  # 실제 서버로
+cargo run --release -p taildesk-agent-core --example testagent -- --port 47833 --server http://100.115.34.104:47900
+cargo run --release -p taildesk-agent-core --example testclient -- --url ws://100.115.34.104:47900/ws/<기기> --ice http://100.115.34.104:47900 --relay
 ```
 
 윈도우 교차 빌드 도구: `~/.local/toolchains/llvm-mingw` (`.cargo/config.toml` 참고, C++ 런타임 정적 링크 → DLL 의존 없음).

@@ -1,0 +1,31 @@
+# TailDesk 서버 (han-ubuntu). scripts/deploy-server.sh 가 ~/taildesk/server/compose.yaml 로 복사해 쓴다:
+#   ~/taildesk/server/src/   저장소 소스 (빌드 문맥)
+#   ~/taildesk/server/data/  TURN 비밀키·접속 기록·기기 기록·download/ (배포해도 그대로)
+# 테일넷 주소(tailscale 이 알려 주는 내 주소)와 루프백에만 바인드한다 → network_mode: host.
+name: taildesk
+services:
+  taildesk-server:
+    build:
+      context: ./src
+      dockerfile: deploy/server/Dockerfile
+    image: taildesk-server:latest
+    container_name: taildesk-server
+    network_mode: host
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      TAILDESK_DATA: /data
+      TAILDESK_BIND: auto
+      TAILDESK_TAILSCALE: /usr/local/bin/tailscale
+      RUST_LOG: "info,turn=warn,webrtc_util=warn,stun=warn"
+    volumes:
+      - ./data:/data
+      # tailscale whois/status (호스트의 tailscaled 소켓과 정적 바이너리)
+      - /var/run/tailscale:/var/run/tailscale
+      - /usr/bin/tailscale:/usr/local/bin/tailscale:ro
+    stop_grace_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
