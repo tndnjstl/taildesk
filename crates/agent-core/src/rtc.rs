@@ -82,8 +82,11 @@ pub fn video_track() -> Arc<TrackLocalStaticSample> {
 }
 
 /// (media 추가) 세션마다 따로 두는 소리 트랙 — 소리를 켠 세션에만 패킷을 쓴다.
+///
+/// 스트림 id 를 영상("taildesk")과 다르게 둔다 — 같으면 브라우저가 립싱크를 맞추려고
+/// 영상 재생을 소리 지터 버퍼만큼 늦출 수 있다 (원격 데스크톱은 영상 지연이 더 중요).
 pub fn audio_track() -> Arc<TrackLocalStaticSample> {
-    Arc::new(TrackLocalStaticSample::new(opus_capability(), "audio".to_owned(), "taildesk".to_owned()))
+    Arc::new(TrackLocalStaticSample::new(opus_capability(), "audio".to_owned(), "taildesk-audio".to_owned()))
 }
 
 /// PeerConnection 안전하게 닫기.
