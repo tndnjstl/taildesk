@@ -243,8 +243,13 @@ impl TestDesk {
                 _ = tokio::time::sleep_until(wake.into()) => {
                     let now = Instant::now();
                     if self.audio_on && now >= next_audio {
-                        self.audio_tick(now);
-                        next_audio += FRAME;
+                        // 루프가 늦어도(디버그 빌드의 느린 인코딩 등) 진짜 장치처럼 밀린 분량을 한꺼번에 낸다 (최대 1초)
+                        let mut frames = 0;
+                        while next_audio <= now && frames < 50 {
+                            frames += 1;
+                            next_audio += FRAME;
+                        }
+                        self.audio_tick(now, frames);
                         if next_audio < now {
                             next_audio = now + FRAME;
                         }
@@ -369,10 +374,10 @@ impl TestDesk {
         true
     }
 
-    /// (media) 20ms 분량 사인파 → Opus
-    fn audio_tick(&mut self, now: Instant) {
+    /// (media) 20ms × `frames` 분량 사인파 → Opus
+    fn audio_tick(&mut self, now: Instant, frames: usize) {
         let Some(p) = self.audio.as_mut() else { return };
-        let pcm = sine(440.0, 0.316, FRAME_SAMPLES, &mut self.audio_phase);
+        let pcm = sine(440.0, 0.316, FRAME_SAMPLES * frames, &mut self.audio_phase);
         p.push_interleaved(&pcm, 2, now);
         match p.drain(now) {
             Ok(pkts) => {
