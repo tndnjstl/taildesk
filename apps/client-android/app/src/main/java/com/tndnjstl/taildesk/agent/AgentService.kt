@@ -309,6 +309,15 @@ class AgentService : Service() {
         thread(name = "td-start") {
             // 테일넷 이름(MagicDNS)을 못 알아내면 폰의 '디바이스 이름' (그래야 info·대시보드에 "localhost" 로 안 나온다)
             val name = DeviceInfo.tailnetName(this) ?: DeviceInfo.deviceName(this)
+            // 개발용(디버그 빌드만): 서버 주소 덮어쓰기 → Rust settings::server() 가 TAILDESK_SERVER 를 먼저 본다
+            if (com.tndnjstl.taildesk.BuildConfig.DEBUG) {
+                val ov = AgentPrefs.serverOverride(this)
+                try {
+                    if (ov != null) android.system.Os.setenv("TAILDESK_SERVER", ov, true) else android.system.Os.unsetenv("TAILDESK_SERVER")
+                } catch (e: Exception) {
+                    Log.w(TAG, "TAILDESK_SERVER 설정 실패", e)
+                }
+            }
             val err = NativeAgent.nativeStart(
                 AgentPrefs.port(this), name, DeviceInfo.osVersion(), DeviceInfo.downloadDir(this), AgentPrefs.allowAnyIp(this),
             )

@@ -98,8 +98,25 @@ class AgentActivity : Activity() {
 
     private fun section(title: String) = text(title, 13f, SUB, true).apply { setPadding(0, 0, 0, dp(6)) }
 
+    /**
+     * 개발용(디버그 빌드만) 서버 주소 바꾸기. 서버는 테일넷·루프백 주소만 받으므로 에뮬레이터에선 adb reverse 를 쓴다:
+     * adb reverse tcp:47866 tcp:47865; adb shell am start -n …/.agent.AgentActivity --es server http://127.0.0.1:47866
+     * ("" = 끔, "default" = 기본 서버). 바꾼 뒤 에이전트를 껐다 켜야 적용된다.
+     */
+    private fun takeServerOverride(i: Intent?) {
+        if (!com.tndnjstl.taildesk.BuildConfig.DEBUG) return
+        i?.getStringExtra("server")?.let { AgentPrefs.setServerOverride(this, if (it == "default") null else it) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        takeServerOverride(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        takeServerOverride(intent)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val scroll = ScrollView(this).apply { setBackgroundColor(BG) }
         val col = LinearLayout(this).apply {
@@ -368,6 +385,7 @@ class AgentActivity : Activity() {
             append("\n프레임 ").append(st.optLong("frames")).append(" (키 ").append(st.optLong("keyframes")).append(")")
             append(" · ").append(android.text.format.Formatter.formatShortFileSize(this@AgentActivity, st.optLong("bytes")))
             if (st.optInt("restarts") > 0) append("\n코어 재시작 ").append(st.optInt("restarts")).append("번")
+            append("\n서버 ").append(st.optString("server").takeIf { it.isNotEmpty() && it != "null" } ?: "쓰지 않음 (직접 접속만)")
             AgentService.lastCaptureError?.let { append("\n화면: ").append(it) }
             append("\n").append(DeviceInfo.osVersion())
         }

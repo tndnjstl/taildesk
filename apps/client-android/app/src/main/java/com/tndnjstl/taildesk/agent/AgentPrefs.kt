@@ -28,6 +28,10 @@ object AgentPrefs {
     fun allowAnyIp(ctx: Context) = p(ctx).getBoolean("allowAnyIp", false)
     fun setAllowAnyIp(ctx: Context, on: Boolean) = p(ctx).edit().putBoolean("allowAnyIp", on).apply()
 
+    /** 개발용(디버그 빌드만): TailDesk 서버 주소 덮어쓰기. "" = 서버 끔, null = 기본 서버 */
+    fun serverOverride(ctx: Context): String? = p(ctx).getString("serverOverride", null)
+    fun setServerOverride(ctx: Context, v: String?) = p(ctx).edit().apply { if (v == null) remove("serverOverride") else putString("serverOverride", v) }.apply()
+
     /** 마지막으로 알아낸 테일넷 기기 이름 (역방향 DNS 실패 때 씀) */
     fun tailnetName(ctx: Context): String? = p(ctx).getString("tailnetName", null)
     fun setTailnetName(ctx: Context, name: String) = p(ctx).edit().putString("tailnetName", name).apply()

@@ -219,6 +219,7 @@ fn start_agent(port: u16) -> Arc<Agent> {
             os_version: "Android 15 (시험)".into(),
             download_dir: Some(std::env::temp_dir().join("taildesk-android-test").to_string_lossy().into_owned()),
             allow_any_ip: false,
+            server: None, // 실제 TailDesk 서버에 등록하지 않음
         })
         .unwrap();
     assert!(agent.start(StartConfig { port, ..Default::default() }).is_err(), "두 번 켜기는 거절");

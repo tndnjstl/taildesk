@@ -153,6 +153,9 @@ RustDesk 의 hbbs(랑데부)+hbbr(릴레이)를 내 테일넷 안에서. 바이�
 - 파일 관리자·채팅·원격 동작(features): 시작 위치 = 공용 저장소·문서·받은 파일 폴더(`GetUserDirs` 에 바로 답함, 앱이 읽을 수 있는 곳만 보임),
   휴지통·입력 차단·원격 재시작은 "지원 안 함"으로 바로 답하고, 화면 잠그기는 접근성 전역 동작. 시청자 채팅은 폰 알림(중요도 높음)으로 띄우고
   알림의 [답장](RemoteInput) → `ChatReply`.
+- TailDesk 서버: 기본 서버(`taildesk_proto::server::DEFAULT_SERVER`)에 상시 연결해 기기로 등록한다 (`settings::server()`,
+  안드로이드엔 설정 파일·환경 변수가 없어 기본값) → 폰이 LTE 에 있어도 서버 기기 목록에 보이고 서버 경유 시그널링·TURN 으로 접속된다.
+  서버가 없거나 죽어 있어도 직접 접속은 그대로. 디버그 빌드만 `AgentActivity --es server <주소|""|default>` 로 바꿀 수 있다(시험용 — 테일넷·루프백 주소만 되므로 에뮬레이터는 `adb reverse` 로 127.0.0.1 을 쓴다).
 - 서비스는 `specialUse` 포그라운드로 먼저 뜨고(부팅 직후에도 허용), 화면 공유 동의를 받으면 `mediaProjection` 유형을 더한다(안드로이드 14 규칙).
 - 부팅 후 자동 시작(선택, 기본 꺼짐) · 앱 업데이트 뒤 다시 시작. 잠금 부팅(LOCKED_BOOT) 상태에서는 시작하지 않는다.
 - 빌드: `crates/agent-android/build-android.sh` (NDK `aarch64-linux-android26-clang`, C++ 런타임 정적 링크, 16KB 정렬) 를 앱 Gradle 의

@@ -85,6 +85,8 @@ pub extern "system" fn Java_com_tndnjstl_taildesk_agent_NativeAgent_nativeStart<
             os_version: get_string(&mut env, &os_version).unwrap_or_default(),
             download_dir: get_string(&mut env, &download_dir),
             allow_any_ip: allow_any_ip != JNI_FALSE,
+            // 안드로이드엔 설정 파일·환경 변수가 없으니 사실상 기본 서버 (taildesk_proto::server::DEFAULT_SERVER)
+            server: taildesk_agent_core::settings::server(),
         };
         tracing::info!("TailDesk 안드로이드 에이전트 {} 켜기: 포트 {} / 이름 {:?} / {}", crate::VERSION, cfg.port, cfg.name, cfg.os_version);
         agent().start(cfg).err()

@@ -34,11 +34,14 @@ pub struct StartConfig {
     pub download_dir: Option<String>,
     /// 개발용: 테일넷이 아닌 주소도 허용
     pub allow_any_ip: bool,
+    /// TailDesk 서버 (None = 서버 없이 직접 접속만). 앱(JNI)은 `settings::server()` = 기본 서버를 넘긴다.
+    /// 기본값은 None — 시험이 실제 서버에 가짜 폰을 등록하지 않게.
+    pub server: Option<String>,
 }
 
 impl Default for StartConfig {
     fn default() -> Self {
-        Self { port: taildesk_proto::DEFAULT_PORT, name: None, os_version: String::new(), download_dir: None, allow_any_ip: false }
+        Self { port: taildesk_proto::DEFAULT_PORT, name: None, os_version: String::new(), download_dir: None, allow_any_ip: false, server: None }
     }
 }
 
@@ -64,6 +67,8 @@ pub struct Status {
     pub keyframes: u64,
     pub bytes: u64,
     pub version: &'static str,
+    /// 붙는 TailDesk 서버 (None = 서버 없이 직접 접속만)
+    pub server: Option<String>,
 }
 
 /// 코어가 다시 시작해도 다시 알려 줄 마지막 값
@@ -298,8 +303,12 @@ async fn run_loop(cfg: StartConfig, sh: Arc<Shared>, mut ev_rx: mpsc::UnboundedR
         allow_any_ip: cfg.allow_any_ip,
         os: "android".into(),
         os_version: cfg.os_version.clone(),
+        // TailDesk 서버에 등록 → 폰이 LTE 에 있어도 서버 기기 목록에 보이고 서버 경유(TURN)로 접속된다.
+        server: cfg.server.clone(),
         ..Default::default()
     };
+    sh.status().server = core_cfg.server.clone();
+    tracing::info!("TailDesk 서버: {}", core_cfg.server.as_deref().unwrap_or("(쓰지 않음)"));
     // 플랫폼 → 지금 코어 중계
     let current: Arc<Mutex<Option<mpsc::UnboundedSender<DesktopEvent>>>> = Arc::new(Mutex::new(None));
     let relay = {
