@@ -50,6 +50,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
+  <!-- 창 없는 백그라운드 앱이라 App Nap 대상 → 캡처·인코딩 타이머가 느려지지 않게 끈다 -->
+  <key>NSAppSleepDisabled</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSScreenCaptureUsageDescription</key><string>TailDesk 로 내 테일넷의 다른 기기에서 이 Mac 화면을 보려면 화면 기록 권한이 필요합니다.</string>
   <key>NSAccessibilityUsageDescription</key><string>원격에서 이 Mac 을 마우스·키보드로 조작하려면 손쉬운 사용 권한이 필요합니다.</string>

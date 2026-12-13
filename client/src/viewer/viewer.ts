@@ -189,6 +189,8 @@ export class Viewer {
     const onVis = () => {
       if (document.hidden) this.releaseAll();
       else {
+        // 돌아왔을 때 (OS 가 앱을 재워) 연결이 끊겨 있었으면 3초 기다리지 말고 바로 다시 연결
+        if (this.session.status === 'reconnecting') this.session.reconnectNow();
         this.requestKeyframe();
         void this.acquireWakeLock();
         void this.pullNativeClipboard();

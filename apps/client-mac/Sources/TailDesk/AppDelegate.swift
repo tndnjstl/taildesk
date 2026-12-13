@@ -12,10 +12,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let bridge = NativeBridge()
     private var keyMonitor: Any?
     private let args = CommandLine.arguments
+    /// App Nap·타이머 늦추기 방지 (다른 앱으로 전환해도 원격 연결 유지). 시스템 잠자기는 막지 않는다.
+    private var keepAwake: NSObjectProtocol?
 
     // MARK: 시작
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        keepAwake = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "TailDesk 원격 연결 유지")
         NSApp.mainMenu = buildMenu()
         installKeyMonitor()
         let c = newWindowController(restoreFrame: true)
@@ -63,6 +68,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cfg.suppressesIncrementalRendering = false
         if #available(macOS 12.3, *) { cfg.preferences.isElementFullscreenEnabled = true }
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
+        // 창이 가려지거나 다른 앱이 앞에 와도 웹뷰를 멈추거나(suspend) 늦추지(throttle) 않는다 → 원격 연결 유지
+        if #available(macOS 14.0, *) { cfg.preferences.inactiveSchedulingPolicy = .none }
         // --no-bridge: 다리 없이 (시험용 — 예: 윈도우 앱 서버를 --url 로 열어 볼 때)
         if !args.contains("--no-bridge") {
             cfg.userContentController.addUserScript(NativeBridge.userScript())

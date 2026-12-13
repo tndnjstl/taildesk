@@ -58,6 +58,9 @@ import java.util.concurrent.TimeUnit
 class MainActivity : Activity() {
 
     companion object {
+        /** 연결 유지 알림의 [연결 끊기] */
+        const val ACTION_DISCONNECT = "com.tndnjstl.taildesk.DISCONNECT"
+        private const val REQ_NOTIFY = 1002
         private const val TAG = "TailDesk"
         private const val APP_HOST = "appassets.androidplatform.net"
         private const val START_URL = "https://$APP_HOST/assets/index.html"
@@ -137,6 +140,12 @@ class MainActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.action == ACTION_DISCONNECT) {
+            // 뷰어를 떠나면 웹 클라이언트가 세션을 정리(bye)하고, onUrlChanged 가 연결 유지 서비스를 끈다
+            webView.evaluateJavascript("location.hash = '#/'", null)
+            KeepAliveService.stop(this)
+            return
+        }
         setIntent(intent)
         val hadRoute = handleIntent(intent)
         if (hadRoute) loadStart()
@@ -157,6 +166,7 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) {
             (backCallback as? OnBackInvokedCallback)?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
         }
+        KeepAliveService.stop(this)
         root.removeView(webView)
         webView.destroy()
         super.onDestroy()
@@ -186,6 +196,8 @@ class MainActivity : Activity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView() {
         webView = WebView(this)
+        // 앱이 백그라운드여도 웹뷰 렌더러 프로세스를 중요하게 유지 (원격 연결이 렌더러 안에서 돈다)
+        webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         root.addView(webView, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         webView.setBackgroundColor(BG)
         webView.isFocusable = true
@@ -385,6 +397,24 @@ class MainActivity : Activity() {
         if (viewer == inViewer) return
         inViewer = viewer
         if (viewer) applyViewerMode() else if (customView == null) applyNormalMode()
+        // 뷰어에 있는 동안만 포그라운드 서비스로 연결 유지 (다른 앱으로 전환해도 끊기지 않게)
+        if (viewer) {
+            val host = frag.substringAfter("view/").substringBefore('?').let { Uri.decode(it) }
+            askNotificationPermissionOnce()
+            KeepAliveService.start(this, host)
+        } else {
+            KeepAliveService.stop(this)
+        }
+    }
+
+    /** 안드로이드 13+: 연결 유지 알림을 보이려면 알림 권한 필요 (거부해도 연결 유지는 동작) */
+    private fun askNotificationPermissionOnce() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        if (prefs.getBoolean("askedNotify", false)) return
+        prefs.edit().putBoolean("askedNotify", true).apply()
+        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
     }
 
     private fun applyViewerMode() {

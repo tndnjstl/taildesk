@@ -87,6 +87,10 @@ pub fn open_window(url: &str) -> std::io::Result<Option<Child>> {
                 .arg(format!("--app={url}"))
                 .arg(format!("--user-data-dir={}", profile.display()))
                 .arg("--no-first-run")
+                // 최소화·가려진 창이어도 타이머·렌더러를 늦추지 않음 → 다른 앱으로 전환해도 원격 연결 유지
+                .arg("--disable-background-timer-throttling")
+                .arg("--disable-renderer-backgrounding")
+                .arg("--disable-backgrounding-occluded-windows")
                 .arg("--no-default-browser-check")
                 .arg("--autoplay-policy=no-user-gesture-required")
                 .arg("--disable-features=Translate,msEdgeSidebarV2,msHubApps")

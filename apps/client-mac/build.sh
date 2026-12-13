@@ -73,6 +73,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSHumanReadableCopyright</key><string>테일넷 안에서만 쓰는 원격 데스크톱</string>
   <key>NSLocalNetworkUsageDescription</key><string>테일넷의 다른 기기(원격 PC)에 접속하려면 네트워크 접근이 필요합니다.</string>
+  <!-- 창을 가리거나 다른 앱으로 전환해도 원격 연결이 끊기지 않게 App Nap 끔 -->
+  <key>NSAppSleepDisabled</key><true/>
   <!-- 테일넷 에이전트(http/ws). 주의: NSAllowsLocalNetworking 등을 같이 넣으면 NSAllowsArbitraryLoads 가 무시된다 -->
   <key>NSAppTransportSecurity</key>
   <dict>
