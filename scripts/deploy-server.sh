@@ -82,7 +82,9 @@ upload_files() {
     warn "올릴 설치 파일이 없습니다 ($DIST)"
   else
     say "설치 파일 올리기: $(for f in "${files[@]}"; do printf '%s ' "$(basename "$f")"; done)"
-    rsync -t --chmod=F644 "${files[@]}" "$HOST:$REMOTE/data/download/"
+    # (맥 기본 rsync 는 --chmod 가 없어 권한은 따로)
+    rsync -t "${files[@]}" "$HOST:$REMOTE/data/download/"
+    remote "chmod 644 ~/$REMOTE/data/download/* 2>/dev/null || true"
   fi
   rm -rf "$tmp"
 }
