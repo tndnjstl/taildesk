@@ -44,6 +44,8 @@ mod perms;
 #[cfg(target_os = "macos")]
 mod platform;
 #[cfg(target_os = "macos")]
+mod power;
+#[cfg(target_os = "macos")]
 mod selftest;
 #[cfg(target_os = "macos")]
 mod sckaudio;

@@ -306,7 +306,7 @@ impl Audio {
     }
 
     fn start(&mut self) -> Result<(), String> {
-        let d = self.shared.current_display().ok_or("화면이 없음")?;
+        let d = crate::power::ensure_awake(&self.shared, "소리 캡처", Duration::from_secs(4)).ok_or(crate::capture::NO_DISPLAY)?;
         let content = shareable_content()?;
         let filter = make_filter(&content, d.cg)?;
         let cfg = unsafe {

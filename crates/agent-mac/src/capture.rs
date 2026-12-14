@@ -412,6 +412,9 @@ impl Enc {
 
 // ───────────────────────── 캡처 스레드 ─────────────────────────
 
+/// 깨워도 활성 화면이 없을 때 (모니터 없음·꺼짐)
+pub(crate) const NO_DISPLAY: &str = "화면이 없음 — 모니터가 꺼져 있거나 연결되지 않았습니다";
+
 struct Active {
     stream: Retained<SCStream>,
     output: Retained<StreamOutput>,
@@ -434,6 +437,8 @@ struct Capturer {
     hw_errors: u32,
     active: Option<Active>,
     want: bool,
+    /// 송출하는 동안 화면 절전을 막는다
+    keep_on: crate::power::KeepDisplayOn,
     last: Option<RawFrame>,
     kf_pending: Option<u32>,
     last_encode: Instant,
@@ -465,6 +470,7 @@ pub fn spawn(shared: Arc<Shared>, stats: SharedStats) -> Sender<CapMsg> {
                 hw_errors: 0,
                 active: None,
                 want: false,
+                keep_on: Default::default(),
                 last: None,
                 kf_pending: None,
                 last_encode: Instant::now(),
@@ -501,6 +507,8 @@ impl Capturer {
         match m {
             CapMsg::Start => {
                 self.want = true;
+                // 시청자가 붙음 → 보는 동안은 화면이 꺼지지 않게 (절전이면 start_stream 이 깨운다)
+                self.keep_on.hold(true);
                 self.shared.streaming.store(true, Ordering::Relaxed);
                 self.shared.cursor_resend.store(true, Ordering::Relaxed);
                 // 새 송출: 인코더는 첫 프레임 때 새로 (첫 프레임 = 키프레임), 하드웨어도 다시 시도
@@ -515,6 +523,7 @@ impl Capturer {
             }
             CapMsg::Stop => {
                 self.want = false;
+                self.keep_on.hold(false);
                 self.shared.streaming.store(false, Ordering::Relaxed);
                 self.kf_pending = None;
                 self.stop_stream();
@@ -771,7 +780,8 @@ impl Capturer {
     }
 
     fn start_stream(&mut self) -> Result<(), String> {
-        let d = self.shared.current_display().ok_or("화면이 없음")?;
+        // 화면 절전이면 활성 화면 목록이 비고 캡처도 안 된다 → 깨우고 잠깐 기다린다
+        let d = crate::power::ensure_awake(&self.shared, "원격 시청", Duration::from_secs(4)).ok_or(NO_DISPLAY)?;
         let content = shareable_content()?;
         let filter = make_filter(&content, d.cg)?;
         let dims = stream_dims(&d, self.params.scale);
@@ -872,6 +882,7 @@ pub fn screenshot_async(shared: Arc<Shared>, req: u64, display: Option<u32>, sca
 
 /// 스크린샷 한 장 (BGRA) — (data, w, h, stride, 화면)
 pub fn capture_bgra(shared: &Shared, display: Option<u32>, scale: f64) -> Result<(Vec<u8>, usize, usize, usize, Display), String> {
+    crate::power::ensure_awake(shared, "스크린샷", Duration::from_secs(4)).ok_or(NO_DISPLAY)?;
     let idx = display.unwrap_or_else(|| shared.current.load(Ordering::Relaxed));
     let d = shared.display(idx).ok_or_else(|| format!("없는 화면 번호 {idx}"))?;
     let content = shareable_content()?;
